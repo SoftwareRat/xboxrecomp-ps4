@@ -259,6 +259,7 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *w, uint32_t n);
  * the run starts in), 0 for another method, before the executor's first
  * method, or with RECOMP_DEBUG=pb_imm=0. */
 uint32_t nv2a_pb_exec_imm(uint32_t method, const uint32_t *w, uint32_t n);
+uint32_t nv2a_pb_exec_batch(uint32_t method, int noninc, const uint32_t *w, uint32_t n);
 const struct nv2a_pb_vsh *nv2a_pb_vsh_state(void);
 const uint32_t *nv2a_pb_tex_regs(void);       /* NV_TEX_REGS words */
 const uint8_t  *nv2a_pb_tex_regs_set(void);   /* 1 where the title wrote one */

@@ -1744,7 +1744,119 @@ static HANDLE g_nv2a_kick_thread;
 static int g_kick_fast;                      /* RECOMP_FAST_KICK */
 static uint64_t g_kick_seen_ns;              /* first seen set, 0 = not set */
 static uint32_t g_kick_count;
+volatile uint32_t g_ps4_put_scans;
+volatile uint32_t g_ps4_kick_clears;
+volatile int32_t  g_ps4_pb_qdepth;
+volatile int32_t  g_ps4_pb_qmax;
 static uint32_t g_scanned_put;   /* DMA_PUT the walker has executed up to */
+
+#if defined(__ORBIS__) || defined(PS4)
+#include <pthread.h>
+#define PS4_PB_SNAP_SLOTS     2u
+#define PS4_PB_SNAP_MAX_WORDS (512u * 1024u) /* 2 MB per slot, 4 MB total */
+typedef struct {
+    uint32_t start_va;
+    uint32_t end_va;
+    uint32_t words;
+    uint32_t valid;
+    uint32_t *buf;
+} Ps4PbSnapSlot;
+
+static Ps4PbSnapSlot s_pb_q[PS4_PB_SNAP_SLOTS];
+static uint32_t      s_pb_q_head; /* consumer (scan worker) */
+static uint32_t      s_pb_q_tail; /* producer (nv2a-ack) */
+static uint32_t      s_pb_q_cnt;
+static pthread_mutex_t s_pb_q_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_pb_q_not_empty = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  s_pb_q_not_full  = PTHREAD_COND_INITIALIZER;
+static pthread_t       s_pb_q_thr;
+static int             s_pb_q_on = -1;
+static int             s_pb_q_started;
+
+extern void nv2a_pb_scan_snap(const uint32_t *buf, uint32_t nwords,
+                              uint32_t start_va, uint32_t end_va);
+
+static volatile uint32_t *s_pb_q_regs;
+
+static void *ps4_pb_scan_worker(void *arg)
+{
+    extern void nv2a_pb_poll(void);
+    extern void ps4_log(const char *fmt, ...);
+    uint32_t jobs_seen = 0;
+    (void)arg;
+    xbox_log_thread_role("nv2a-scan", 0);
+    for (;;) {
+        Ps4PbSnapSlot job;
+        pthread_mutex_lock(&s_pb_q_mtx);
+        while (s_pb_q_cnt == 0)
+            pthread_cond_wait(&s_pb_q_not_empty, &s_pb_q_mtx);
+        job = s_pb_q[s_pb_q_head];
+        pthread_mutex_unlock(&s_pb_q_mtx);
+
+        if (job.valid) {
+            if (jobs_seen < 3u)
+                ps4_log("[PS4-PBQ] job #%u start=0x%08X end=0x%08X words=%u\n",
+                        jobs_seen, job.start_va, job.end_va, job.words);
+            nv2a_pb_scan_snap(job.buf, job.words, job.start_va, job.end_va);
+            if (s_pb_q_regs)
+                pgraph_fence_tick(s_pb_q_regs);
+            nv2a_pb_poll();
+            if (jobs_seen < 3u)
+                ps4_log("[PS4-PBQ] job #%u done\n", jobs_seen);
+            jobs_seen++;
+        }
+
+        pthread_mutex_lock(&s_pb_q_mtx);
+        s_pb_q[s_pb_q_head].valid = 0;
+        s_pb_q_head = (s_pb_q_head + 1u) % PS4_PB_SNAP_SLOTS;
+        s_pb_q_cnt--;
+        g_ps4_pb_qdepth = (int32_t)s_pb_q_cnt;
+        pthread_cond_signal(&s_pb_q_not_full);
+        pthread_mutex_unlock(&s_pb_q_mtx);
+    }
+    return NULL;
+}
+
+static void ps4_pb_q_init(void)
+{
+    extern void ps4_log(const char *fmt, ...);
+    if (s_pb_q_on >= 0)
+        return;
+    const char *e = getenv("RECOMP_PS4_PB_QUEUE");
+    if (!(e && e[0] == '1')) {
+        s_pb_q_on = 0;
+        ps4_log("[PS4-PBQ] disabled (set RECOMP_PS4_PB_QUEUE=1 to enable)\n");
+        return;
+    }
+    for (uint32_t i = 0; i < PS4_PB_SNAP_SLOTS; i++) {
+        s_pb_q[i].buf = (uint32_t *)malloc((size_t)PS4_PB_SNAP_MAX_WORDS * 4u);
+        if (!s_pb_q[i].buf) {
+            s_pb_q_on = 0;
+            ps4_log("[PS4-PBQ] alloc failed, falling back to sync\n");
+            return;
+        }
+    }
+    int rc = pthread_create(&s_pb_q_thr, NULL, ps4_pb_scan_worker, NULL);
+    if (rc != 0) {
+        s_pb_q_on = 0;
+        ps4_log("[PS4-PBQ] pthread_create failed rc=%d, falling back to sync\n", rc);
+        return;
+    }
+    s_pb_q_started = 1;
+    s_pb_q_on = 1;
+    ps4_log("[PS4-PBQ] 2-slot pushbuffer snapshot ring ACTIVE (2x2MB, default stack)\n");
+}
+
+static void ps4_pb_q_drain(void)
+{
+    if (!s_pb_q_started)
+        return;
+    pthread_mutex_lock(&s_pb_q_mtx);
+    while (s_pb_q_cnt > 0)
+        pthread_cond_wait(&s_pb_q_not_full, &s_pb_q_mtx);
+    pthread_mutex_unlock(&s_pb_q_mtx);
+}
+#endif
 static uint64_t g_kick_wait_ns;
 
 uint64_t nv2a_pb_now_ns(void);
@@ -1788,6 +1900,7 @@ static void kick_cleared(uint64_t now)
      * --spin-waits) may be sleeping on it: the ack is its wake-up. */
     xbox_SpinWake();
     __atomic_fetch_add(&g_kick_count, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_ps4_kick_clears, 1, __ATOMIC_RELAXED);
     if (seen && now > seen)
         __atomic_fetch_add(&g_kick_wait_ns, now - seen, __ATOMIC_RELAXED);
 }
@@ -1835,10 +1948,37 @@ static void xbox_Nv2aKickStart(void *regs)
 #define NV2A_ACK_PCRTC_INTR_0       0x600100u
 #define NV2A_ACK_PCRTC_INTR_VBLANK  (1u << 0)
 
+static void nv2a_inc_get_cb(uint32_t get_phys, void *ctx)
+{
+#if defined(__ORBIS__) || defined(PS4)
+    if (s_pb_q_on == 1)
+        return;
+#endif
+    volatile uint32_t *regs = (volatile uint32_t *)ctx;
+    volatile uint32_t *get =
+        (volatile uint32_t *)((char *)ctx + NV2A_USER_DMA_GET);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (*get != get_phys) {
+        *get = get_phys;
+        pgraph_fence_tick(regs);
+        xbox_SpinWake();
+    }
+}
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     xbox_log_thread_role("nv2a-ack", 0);
     volatile uint32_t *regs = (volatile uint32_t *)param;
+#if defined(__ORBIS__) || defined(PS4)
+    {
+        extern void nv2a_pb_set_get_cb(void (*fn)(uint32_t, void *), void *ctx);
+        const char *e = getenv("RECOMP_PS4_INC_GET");
+        if (!(e && e[0] == '0'))
+            nv2a_pb_set_get_cb(nv2a_inc_get_cb, (void *)regs);
+        s_pb_q_regs = regs;
+        ps4_pb_q_init();
+    }
+#endif
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
             volatile uint32_t *r =
@@ -1894,7 +2034,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         framebuffer_probe_tick();
         {
             extern void nv2a_pb_poll(void);
-            nv2a_pb_poll();                /* deferred GPU reports */
+#if defined(__ORBIS__) || defined(PS4)
+            if (s_pb_q_on != 1)
+#endif
+                nv2a_pb_poll();                /* deferred GPU reports */
         }
 
         /* Which framebuffer the display would be scanning out.
@@ -1920,6 +2063,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
              * reads them and not older data (arm64 reorders loads). */
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (put != g_scanned_put || (now_ms - last_put_ms) > 2000) {
+                int pbq_skip_advance = 0;
                 /* Survey the segment the title just submitted, once. */
                 {
                     extern void nv2a_pb_scan(uint32_t, uint32_t);
@@ -1955,6 +2099,51 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                      * never leaves there; whether it happened went with
                      * timing. */
                     if (g_scanned_put && put != g_scanned_put) {
+                        __atomic_fetch_add(&g_ps4_put_scans, 1, __ATOMIC_RELAXED);
+#if defined(__ORBIS__) || defined(PS4)
+                        static uint32_t s_pbq_warmup;
+                        if (s_pbq_warmup < 20u)
+                            s_pbq_warmup++;
+                        if (s_pb_q_on == 1 && s_pbq_warmup >= 20u) {
+                            uint32_t s_off = g_scanned_put & 0x0FFFFFFFu;
+                            uint32_t e_off = put & 0x0FFFFFFFu;
+                            uint32_t nwords = (e_off > s_off) ? ((e_off - s_off) >> 2) : 0u;
+                            if (nwords > 0u && nwords <= PS4_PB_SNAP_MAX_WORDS) {
+                                const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+                                uint32_t s_va = XBOX_CONTIG_BASE | s_off;
+                                uint32_t e_va = XBOX_CONTIG_BASE | e_off;
+                                pthread_mutex_lock(&s_pb_q_mtx);
+                                if (s_pb_q_cnt >= PS4_PB_SNAP_SLOTS) {
+                                    pthread_mutex_unlock(&s_pb_q_mtx);
+                                    pbq_skip_advance = 1;
+                                } else {
+                                    uint32_t slot = s_pb_q_tail;
+                                    memcpy(s_pb_q[slot].buf, mem + s_va, (size_t)nwords * 4u);
+                                    s_pb_q[slot].start_va = s_va;
+                                    s_pb_q[slot].end_va   = e_va;
+                                    s_pb_q[slot].words    = nwords;
+                                    s_pb_q[slot].valid    = 1;
+                                    s_pb_q_tail = (s_pb_q_tail + 1u) % PS4_PB_SNAP_SLOTS;
+                                    s_pb_q_cnt++;
+                                    g_ps4_pb_qdepth = (int32_t)s_pb_q_cnt;
+                                    if ((int32_t)s_pb_q_cnt > g_ps4_pb_qmax)
+                                        g_ps4_pb_qmax = (int32_t)s_pb_q_cnt;
+                                    pthread_cond_signal(&s_pb_q_not_empty);
+                                    pthread_mutex_unlock(&s_pb_q_mtx);
+                                }
+                            } else {
+                                pthread_mutex_lock(&s_pb_q_mtx);
+                                uint32_t qc = s_pb_q_cnt;
+                                pthread_mutex_unlock(&s_pb_q_mtx);
+                                if (qc > 0) {
+                                    pbq_skip_advance = 1;
+                                } else {
+                                    nv2a_pb_scan(XBOX_CONTIG_BASE | s_off,
+                                                 XBOX_CONTIG_BASE | e_off);
+                                }
+                            }
+                        } else
+#endif
                         nv2a_pb_scan(XBOX_CONTIG_BASE | (g_scanned_put & 0x0FFFFFFFu),
                                      XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
                         if (put < g_scanned_put && recomp_env(RENV_PB_WRAP_TRACE)) {
@@ -1982,8 +2171,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         nv2a_pb_scan_report();
                     }
                 }
-                /* Consumed, now that it has actually been executed. */
-                {
+                /* Consumed, now that it has actually been executed (or snapshotted). */
+                if (!pbq_skip_advance) {
                     volatile uint32_t *get =
                         (volatile uint32_t *)((char *)regs
                                               + NV2A_USER_DMA_GET);
@@ -1996,9 +2185,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                          * wait-for-idle) may be sleeping on it. */
                         xbox_SpinWake();
                     }
+#if defined(__ORBIS__) || defined(PS4)
+                    if (s_pb_q_on != 1)
+#endif
+                        pgraph_fence_tick(regs);
+                    g_scanned_put = put; last_put_ms = now_ms;
+                } else {
+                    kick_nap_us(50);
                 }
-                pgraph_fence_tick(regs);
-                g_scanned_put = put; last_put_ms = now_ms;
                 /* GET as well as PUT. A title that stops submitting has either
                  * finished or is spinning on the GPU catching up, and only GET
                  * tells those apart -- D3D waits for GET to reach PUT before it

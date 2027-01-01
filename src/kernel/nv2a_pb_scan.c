@@ -503,11 +503,39 @@ static inline uint32_t block_words(uint32_t va, uint32_t end_va, uint32_t words)
     return n;
 }
 
+static void (*s_get_cb)(uint32_t get_phys, void *ctx);
+static void  *s_get_ctx;
+
+void nv2a_pb_set_get_cb(void (*fn)(uint32_t get_phys, void *ctx), void *ctx)
+{
+    s_get_cb = fn;
+    s_get_ctx = ctx;
+}
+
+static const uint32_t *s_snap_buf;
+static uint32_t        s_snap_start_va;
+static uint32_t        s_snap_end_va;
+static uint32_t        s_snap_words;
+
+void nv2a_pb_scan(uint32_t start_va, uint32_t end_va);
+
+void nv2a_pb_scan_snap(const uint32_t *buf, uint32_t nwords,
+                       uint32_t start_va, uint32_t end_va)
+{
+    s_snap_buf = buf;
+    s_snap_start_va = start_va;
+    s_snap_end_va = end_va;
+    s_snap_words = nwords;
+    nv2a_pb_scan(start_va, end_va);
+    s_snap_buf = NULL;
+    s_snap_words = 0;
+}
+
 void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     uint32_t va = start_va, ret_va = 0, at = start_va, w = 0;
-    uint32_t words = 0, jumps = 0, unknown = 0;
+    uint32_t words = 0, jumps = 0, unknown = 0, last_get_words = 0;
     static int inject = -1;
     const char *why = NULL;
     int in_call = 0;
@@ -549,7 +577,11 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         if (s_left && s_block && s_noninc && s_subch == 0
                 && (s_method == 0x1800u || s_method == 0x1818u)) {
             uint32_t n = block_words(va, end_va, words);
-            if (n && nv2a_pb_exec_run(s_method, (const uint32_t *)(mem + va), n)) {
+            const uint32_t *src = (s_snap_buf && !in_call && va >= s_snap_start_va && va < s_snap_end_va
+                                   && ((va - s_snap_start_va) >> 2) + n <= s_snap_words)
+                ? &s_snap_buf[(va - s_snap_start_va) >> 2]
+                : (const uint32_t *)(mem + va);
+            if (n && nv2a_pb_exec_run(s_method, src, n)) {
                 va += 4u * n;
                 at = va - 4u;
                 words += n;
@@ -564,7 +596,11 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         if (s_left && s_block && !s_noninc && s_subch == 0
                 && s_method - 0x1500u < 0x600u) {
             uint32_t n = block_words(va, end_va, words);
-            if (n && (n = nv2a_pb_exec_imm(s_method, (const uint32_t *)(mem + va), n))) {
+            const uint32_t *src = (s_snap_buf && !in_call && va >= s_snap_start_va && va < s_snap_end_va
+                                   && ((va - s_snap_start_va) >> 2) + n <= s_snap_words)
+                ? &s_snap_buf[(va - s_snap_start_va) >> 2]
+                : (const uint32_t *)(mem + va);
+            if (n && (n = nv2a_pb_exec_imm(s_method, src, n))) {
                 va += 4u * n;
                 at = va - 4u;
                 words += n;
@@ -573,13 +609,42 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                 continue;
             }
         }
+        /* Batch fastpath for hot multi-word subchannel-0 state runs
+         * (transform constants/programs, vertex attr arrays, combiner/tex blocks). */
+        if (s_left > 1u && s_block && s_subch == 0) {
+            uint32_t n = block_words(va, end_va, words);
+            if (n > 1u) {
+                const uint32_t *src = (s_snap_buf && !in_call && va >= s_snap_start_va && va < s_snap_end_va
+                                       && ((va - s_snap_start_va) >> 2) + n <= s_snap_words)
+                    ? &s_snap_buf[(va - s_snap_start_va) >> 2]
+                    : (const uint32_t *)(mem + va);
+                if ((n = nv2a_pb_exec_batch(s_method, s_noninc, src, n))) {
+                    va += 4u * n;
+                    at = va - 4u;
+                    words += n;
+                    s_left -= n;
+                    if (!s_noninc)
+                        s_method += 4u * n;
+                    continue;
+                }
+            }
+        }
         at = va;
         w = 0;
         if (s_sm_r != s_sm_w)
             sm_reach(va);
         if (words >= 0x100000u) { why = "word limit"; break; }
         if (!pb_in_window(va)) { why = "outside the contiguous window"; break; }
-        w = *(const uint32_t *)(mem + va);
+        if (s_get_cb && !s_left && !in_call && (words - last_get_words) >= 512u) {
+            s_get_cb(va & 0x0FFFFFFFu, s_get_ctx);
+            last_get_words = words;
+        }
+        if (s_snap_buf && !in_call && va >= s_snap_start_va && va < s_snap_end_va) {
+            uint32_t idx = (va - s_snap_start_va) >> 2;
+            w = (idx < s_snap_words) ? s_snap_buf[idx] : *(const uint32_t *)(mem + va);
+        } else {
+            w = *(const uint32_t *)(mem + va);
+        }
         va += 4;
         words++;
 

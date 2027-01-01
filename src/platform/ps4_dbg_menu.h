@@ -23,7 +23,8 @@ extern volatile int g_ps4_dbg_bc;            /* 8: NATIVE BC1/2/3 */
 extern volatile int g_ps4_dbg_vraw;          /* 9: NATIVE VTX */
 extern volatile int g_ps4_dbg_zc;            /* 10: ZERO COPY */
 extern volatile int g_ps4_dbg_cas;           /* 11: CAS SCHAERFE */
-extern volatile int g_ps4_dbg_pink;          /* 12: PINK TEST */
+extern volatile int g_ps4_dbg_pink;          /* 12: legacy (replaced by LOD) */
+extern volatile int g_ps4_dbg_lod;           /* 12: SCENERY LOD (0=1.0, 1=0.6, 2=0.4) */
 extern volatile int g_ps4_dbg_tex_gen;       /* Bumped when BC toggle changes */
 
 extern volatile int g_ps4_dbg_stage_cache;

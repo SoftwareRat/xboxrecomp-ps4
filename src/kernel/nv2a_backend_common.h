@@ -637,11 +637,33 @@ static inline unsigned nv2a_memo_slot(const uint32_t *w, size_t n, unsigned mask
  * did for itself, once. The running values are 32-bit, as they were: with
  * 16-bit ones clang 11 (the Linux release compiler) made it three times
  * slower. */
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
+
 static inline void nv2a_idx_range(const uint16_t *v, uint32_t n,
                                   uint32_t *lo, uint32_t *hi)
 {
-    uint32_t a = *lo, b = *hi, i;
-    for (i = 0; i < n; i++) {
+    uint32_t a = *lo, b = *hi, i = 0;
+#if defined(__SSE4_1__)
+    if (n >= 8u) {
+        __m128i vmin = _mm_set1_epi16((short)(a > 0xFFFFu ? 0xFFFFu : a));
+        __m128i vmax = _mm_set1_epi16((short)(b > 0xFFFFu ? 0xFFFFu : b));
+        for (; i + 8u <= n; i += 8u) {
+            __m128i x = _mm_loadu_si128((const __m128i *)(v + i));
+            vmin = _mm_min_epu16(vmin, x);
+            vmax = _mm_max_epu16(vmax, x);
+        }
+        uint16_t tmin[8], tmax[8];
+        _mm_storeu_si128((__m128i *)tmin, vmin);
+        _mm_storeu_si128((__m128i *)tmax, vmax);
+        for (uint32_t k = 0; k < 8u; k++) {
+            if (tmin[k] < a) a = tmin[k];
+            if (tmax[k] > b) b = tmax[k];
+        }
+    }
+#endif
+    for (; i < n; i++) {
         uint32_t x = v[i];
         if (x < a) a = x;
         if (x > b) b = x;

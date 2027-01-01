@@ -54,6 +54,7 @@ volatile int g_ps4_dbg_vraw        = 1;
 volatile int g_ps4_dbg_zc          = 1;
 volatile int g_ps4_dbg_cas         = 1;
 volatile int g_ps4_dbg_pink        = 0;
+volatile int g_ps4_dbg_lod         = 0; /* 0=1.0, 1=0.6, 2=0.4 */
 volatile int g_ps4_dbg_tex_gen     = 1;
 volatile int g_ps4_dbg_stage_cache = 1;
 volatile int g_ps4_dbg_hash_5slice = 1;
@@ -117,7 +118,7 @@ static const char *const k_dbg_labels[PS4_DBG_ITEM_COUNT] = {
     "NATIVE VTX",
     "ZERO COPY VBUF",
     "CAS SCHAERFE",
-    "PINK TEST",
+    "SCENERY LOD",
 };
 
 const char *ps4_dbg_menu_label(int idx)
@@ -144,7 +145,7 @@ int ps4_dbg_menu_get(int idx)
     case 9: return g_ps4_dbg_vraw;
     case 10: return g_ps4_dbg_zc;
     case 11: return g_ps4_dbg_cas;
-    case 12: return g_ps4_dbg_pink;
+    case 12: return g_ps4_dbg_lod;
     default: return 0;
     }
 }
@@ -170,7 +171,7 @@ void ps4_dbg_menu_toggle(int idx)
     case 9: g_ps4_dbg_vraw = !g_ps4_dbg_vraw; break;
     case 10: g_ps4_dbg_zc = !g_ps4_dbg_zc; break;
     case 11: g_ps4_dbg_cas = !g_ps4_dbg_cas; break;
-    case 12: g_ps4_dbg_pink = !g_ps4_dbg_pink; break;
+    case 12: g_ps4_dbg_lod = (g_ps4_dbg_lod + 1) % 3; break;
     default: break;
     }
 }
@@ -665,7 +666,13 @@ static void ps4_dbg_draw_overlay(VkCommandBuffer cb, VkImage dst)
         }
         dbg_draw_str(fb, 12, y, ps4_dbg_menu_label(i), i == cur ? yellow : white);
         int v = ps4_dbg_menu_get(i);
-        dbg_draw_str(fb, DBG_OV_W - 22, y, v ? "ON" : "OFF", v ? green : red);
+        if (!g_ps4_dbg_page && i == 12) {
+            const char *lt = (v == 1) ? "0.6" : (v == 2) ? "0.4" : "1.0";
+            uint32_t lc = (v == 0) ? green : (v == 1) ? yellow : red;
+            dbg_draw_str(fb, DBG_OV_W - 22, y, lt, lc);
+        } else {
+            dbg_draw_str(fb, DBG_OV_W - 22, y, v ? "ON" : "OFF", v ? green : red);
+        }
     }
 
     nvk_image_barrier(cb, s_dbg_im.img, VK_IMAGE_ASPECT_COLOR_BIT,

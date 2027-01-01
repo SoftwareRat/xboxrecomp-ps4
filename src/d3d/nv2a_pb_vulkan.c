@@ -335,6 +335,9 @@ static VkDescriptorSet s_last_tset;
 static uint32_t s_last_dyn_off[3];
 static int      s_desc0_valid;
 static int      s_ib_bound;
+static uint32_t s_last_vb_nbind;
+static VkBuffer s_last_vb_buf[NV2A_VS_MAX_INPUTS];
+static VkDeviceSize s_last_vb_off[NV2A_VS_MAX_INPUTS];
 
 /* Deferred triangle-list draw batch: merges consecutive draws with identical
  * pipeline, dynamic state, descriptor sets, and vertex stride into a single
@@ -360,7 +363,13 @@ static void flush_pending_draw(void)
     if (!s_pend.active)
         return;
     s_pend.active = 0;
-    vkCmdBindVertexBuffers(s_cmd, 0, 1, &s_ring[RING_VB].buf, &s_pend.vb_off);
+    if (s_last_vb_nbind != 1 || s_last_vb_buf[0] != s_ring[RING_VB].buf
+            || s_last_vb_off[0] != s_pend.vb_off) {
+        vkCmdBindVertexBuffers(s_cmd, 0, 1, &s_ring[RING_VB].buf, &s_pend.vb_off);
+        s_last_vb_nbind = 1;
+        s_last_vb_buf[0] = s_ring[RING_VB].buf;
+        s_last_vb_off[0] = s_pend.vb_off;
+    }
     if (!s_ib_bound) {
         vkCmdBindIndexBuffer(s_cmd, s_ring[RING_IB].buf, 0, VK_INDEX_TYPE_UINT32);
         s_ib_bound = 1;
@@ -678,6 +687,7 @@ static void ensure_cmd(void)
         s_last_tset = VK_NULL_HANDLE;
         s_desc0_valid = 0;
         s_ib_bound = 0;
+        s_last_vb_nbind = 0;
         s_pend.active = 0;
         if (s_cmd)
             texup_cmd_begin(s_cmd);   /* BO-245: the frame's GPU time */
@@ -705,10 +715,23 @@ typedef struct RenderTarget RenderTarget;
 static RenderTarget *s_enc_rt;   /* the target the open pass draws into */
 static DepthTarget  *s_enc_dt;   /* and its depth attachment, or NULL */
 
+#if defined(__ORBIS__) || defined(PS4)
+static uint64_t s_spl_st, s_spl_prep, s_spl_enq, s_spl_sf, s_spl_sf_wait;
+static void ps4_sec_flush_pass(void);
+static int  s_sec_pass_on;
+static VkFormat s_sec_color_fmt;
+static VkFormat s_sec_depth_fmt;
+static VkFormat s_sec_stencil_fmt;
+static int  s_sec_enabled;
+static int  s_occ_slot;
+#endif
 static void end_encoder(void)
 {
     if (s_pass) {
         flush_pending_draw();
+#if defined(__ORBIS__) || defined(PS4)
+        ps4_sec_flush_pass();
+#endif
         occ_pass_end();
         if (s_vf) {
             uint64_t t0 = now_ns();
@@ -727,14 +750,19 @@ static void end_encoder(void)
     s_enc_dt = NULL;
 }
 
-/* Last uniform data placed, per block, so an unchanged block is not placed
- * again; reset with the ring. */
+/* Last uniform data placed, 16-slot cache per block; reset with the ring. */
+#define UMEMO_SLOTS 16
 static struct {
-    int          valid[3];
-    VkDeviceSize off[3];
-    uint8_t      vs[VS_C_BYTES];
-    uint8_t      vp[sizeof(struct nv2a_vp_consts)];
-    uint8_t      ps[sizeof(VkPsConsts)];
+    int          valid[3][UMEMO_SLOTS];
+    uint32_t     hash[3][UMEMO_SLOTS];
+    VkDeviceSize off[3][UMEMO_SLOTS];
+    uint32_t     next[3];
+    uint32_t     last[3];
+    uint32_t     vs_gen[UMEMO_SLOTS];
+    uint16_t     vs_lo[UMEMO_SLOTS];
+    uint16_t     vs_hi[UMEMO_SLOTS];
+    uint8_t      vp[UMEMO_SLOTS][sizeof(struct nv2a_vp_consts)];
+    uint8_t      ps[UMEMO_SLOTS][sizeof(VkPsConsts)];
 } s_umemo;
 
 static void rings_reset(void)
@@ -743,6 +771,7 @@ static void rings_reset(void)
     for (k = 0; k < RING_N; k++)
         s_ring_pos[k] = 0;
     memset(s_umemo.valid, 0, sizeof s_umemo.valid);
+    memset(s_umemo.next, 0, sizeof s_umemo.next);
 }
 
 /* End the open pass, submit what is recorded (uploads first) and, with
@@ -1155,6 +1184,15 @@ static void begin_pass(RenderTarget *rt, int clear, const float c[4],
         ri.pStencilAttachment = &sa;
         dt->fresh = 0;
     }
+#if defined(__ORBIS__) || defined(PS4)
+    s_sec_pass_on = (s_sec_enabled && s_occ_slot < 0 && s_frames <= 4);
+    if (s_sec_pass_on) {
+        ri.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        s_sec_color_fmt = rt->im.format;
+        s_sec_depth_fmt = dt ? dt->im.format : VK_FORMAT_UNDEFINED;
+        s_sec_stencil_fmt = dt ? dt->im.format : VK_FORMAT_UNDEFINED;
+    }
+#endif
     vkCmdBeginRendering(s_cmd, &ri);
     s_sn.passes++;
     s_sn.zpasses += dt != NULL;
@@ -1895,6 +1933,8 @@ typedef struct {
     uint16_t       inputs;
     int            used, bad;
     uint64_t       kid;       /* nv2a_fnv64 of the slots: the disk key's id */
+    uint16_t       const_lo;
+    uint16_t       const_hi;
     VkShaderModule mod;
 } VsEntry;
 static VsEntry s_vs[VS_MAX];
@@ -1908,10 +1948,41 @@ static nv2a_pcache *s_pcf;
 static void pc_put(uint32_t type, const void *data, uint32_t len);
 static void pc_warm_begin(int first);
 
+static void vs_const_range(const NV2AVshProgram *p, uint16_t *out_lo, uint16_t *out_hi)
+{
+    int lo = NV2A_VS_MAX_CONSTANTS, hi = -1;
+    int i, s;
+    for (i = 0; i < p->length; i++) {
+        const NV2AVshInstruction *ins = &p->insns[i];
+        for (s = 0; s < 4; s++) {
+            const NV2AVshSrcOperand *op = (s < 3) ? &ins->mac_src[s] : &ins->ilu_src;
+            if (op->reg_type == NV2A_VSH_REG_CONST) {
+                if (op->rel_addr) {
+                    *out_lo = 0;
+                    *out_hi = NV2A_VS_MAX_CONSTANTS;
+                    return;
+                }
+                if (op->reg_index >= 0 && op->reg_index < NV2A_VS_MAX_CONSTANTS) {
+                    if (op->reg_index < lo) lo = op->reg_index;
+                    if (op->reg_index > hi) hi = op->reg_index;
+                }
+            }
+        }
+    }
+    if (hi < lo) {
+        *out_lo = 0;
+        *out_hi = 1;
+    } else {
+        *out_lo = (uint16_t)lo;
+        *out_hi = (uint16_t)(hi + 1);
+    }
+}
+
 /* The module for `n` slots of program (up to its FINAL), or VK_NULL_HANDLE;
  * its inputs in *inputs. Any thread: `parsed` and `glsl` (65536) are the
  * caller's. */
 static VkShaderModule vs_build(const uint32_t *slots, int n, uint32_t hash, uint16_t *inputs,
+                               uint16_t *c_lo, uint16_t *c_hi,
                                NV2AVshProgram *parsed, char *glsl, int prewarm)
 {
     VkShaderModule m = VK_NULL_HANDLE;
@@ -1926,6 +1997,7 @@ static VkShaderModule vs_build(const uint32_t *slots, int n, uint32_t hash, uint
         fprintf(stderr, LOGP "%s: no GLSL\n", what);
     } else if ((m = module_from_glsl(NVK_STAGE_VERTEX, glsl, what)) != VK_NULL_HANDLE) {
         *inputs = parsed->inputs_read;
+        vs_const_range(parsed, c_lo, c_hi);
         COUNT(s_vs_compiled);
         pc_note(prewarm, PC_VS, t, what);
     }
@@ -1943,7 +2015,8 @@ static VsEntry *vs_find(uint32_t hash)
 }
 
 /* s_pc_mu held. A free entry taken for `hash`, or NULL when the table is full. */
-static VsEntry *vs_take(uint32_t hash, uint64_t kid, VkShaderModule mod, uint16_t inputs)
+static VsEntry *vs_take(uint32_t hash, uint64_t kid, VkShaderModule mod, uint16_t inputs,
+                        uint16_t c_lo, uint16_t c_hi)
 {
     int i;
     for (i = 0; i < VS_MAX && s_vs[i].used; i++)
@@ -1954,6 +2027,8 @@ static VsEntry *vs_take(uint32_t hash, uint64_t kid, VkShaderModule mod, uint16_
     s_vs[i].kid = kid;
     s_vs[i].mod = mod;
     s_vs[i].inputs = inputs;
+    s_vs[i].const_lo = c_lo;
+    s_vs[i].const_hi = c_hi;
     s_vs[i].bad = mod ? 0 : 1;
     s_vs[i].used = 1;
     return &s_vs[i];
@@ -1996,18 +2071,18 @@ static VsEntry *vs_cache(void)
     }
     if (!e) {
         const uint32_t *slots = &v->prog[v->start][0];
-        uint16_t inputs = 0;
+        uint16_t inputs = 0, c_lo = 0, c_hi = NV2A_VS_MAX_CONSTANTS;
         VkShaderModule mod;
         if (!len || len > NV2A_VSH_SLOTS - v->start)
             len = NV2A_VSH_SLOTS - v->start;
-        mod = vs_build(slots, (int)len, hash, &inputs, &parsed, glsl, 0);
+        mod = vs_build(slots, (int)len, hash, &inputs, &c_lo, &c_hi, &parsed, glsl, 0);
         pthread_mutex_lock(&s_pc_mu);
         if ((e = vs_find(hash)) != NULL) {
             if (mod)                    /* the pre-warm thread was first */
                 vkDestroyShaderModule(s_dev, mod, NULL);
             mod = VK_NULL_HANDLE;
         } else {
-            e = vs_take(hash, vs_kid(slots, (size_t)len * 16u), mod, inputs);
+            e = vs_take(hash, vs_kid(slots, (size_t)len * 16u), mod, inputs, c_lo, c_hi);
         }
         pthread_mutex_unlock(&s_pc_mu);
         if (!e)
@@ -2458,7 +2533,40 @@ static inline int ps4_zc_covers(const uint8_t *ptr, size_t len, VkDeviceSize *of
 }
 
 /* ---- PS4 Jaguar Worker Pool (Cores 2 & 3, same 2 MB L2 module as guest/nv2a-ack) ---- */
-#define PS4_VK_WORKERS 2
+#define PS4_VK_WORKERS      2
+#define PS4_SEC_MAX_FRAMES  4
+#define PS4_SEC_CBS_FRAME   32
+#define PS4_SEC_CHUNK_CAP   64
+#define PS4_SEC_ORDER_MAX   64
+
+typedef struct {
+    VkPipeline      pso;
+    VkDescriptorSet tset;
+    uint32_t        dyn_off[3];
+    uint8_t         vb_nbind;
+    uint8_t         zb_split;
+    uint8_t         pad[2];
+    uint32_t        uo_plain;
+    VkBuffer        vb_buf[NV2A_VS_MAX_INPUTS];
+    VkDeviceSize    vb_off[NV2A_VS_MAX_INPUTS];
+    uint32_t        nidx;
+    uint32_t        first_index;
+    int32_t         base_vertex;
+    uint32_t       *p2l_dst;
+    const uint16_t *p2l_src;
+    uint32_t        p2l_prim;
+    uint32_t        p2l_cnt;
+    uint32_t        p2l_lo;
+    DynState        dyn;
+} SecDrawCmd;
+
+#define PS4_SEC_RAW_IDX_CAP (131072u)
+static uint16_t s_sec_raw_idx[PS4_VK_WORKERS][PS4_SEC_RAW_IDX_CAP];
+static uint32_t s_sec_raw_used[PS4_VK_WORKERS];
+static int      s_sec_p2l_on = -1;
+
+enum { VKW_JOB_GATHER = 0, VKW_JOB_SECCB = 1 };
+
 typedef struct {
     const struct nv2a_pb_draw *d;
     const int                 *slot;
@@ -2470,13 +2578,270 @@ typedef struct {
     float                     *dst;
 } VtxGatherJob;
 
+typedef struct {
+    VkCommandBuffer cb;
+    VkFormat        color_fmt;
+    VkFormat        depth_fmt;
+    VkFormat        stencil_fmt;
+    uint32_t        count;
+    SecDrawCmd     *cmds;
+} SecCbJob;
+
 static pthread_t        s_vkw_thr[PS4_VK_WORKERS];
-static VkCommandPool    s_vkw_pool[PS4_VK_WORKERS];
-static VkCommandBuffer  s_vkw_sec_cb[PS4_VK_WORKERS];
+static VkCommandPool    s_vkw_pool_f[PS4_VK_WORKERS][PS4_SEC_MAX_FRAMES];
+static VkCommandBuffer  s_vkw_sec_cb_f[PS4_VK_WORKERS][PS4_SEC_MAX_FRAMES][PS4_SEC_CBS_FRAME];
+static uint32_t         s_vkw_sec_used[PS4_VK_WORKERS][PS4_SEC_MAX_FRAMES];
+static SecDrawCmd       s_sec_buf[PS4_VK_WORKERS][PS4_SEC_CHUNK_CAP];
+static int              s_vkw_job_kind[PS4_VK_WORKERS];
 static VtxGatherJob     s_vkw_job[PS4_VK_WORKERS];
+static SecCbJob         s_vkw_sec_job[PS4_VK_WORKERS];
 static _Atomic uint32_t s_vkw_gen[PS4_VK_WORKERS];
 static _Atomic uint32_t s_vkw_done[PS4_VK_WORKERS];
+static uint32_t         s_vkw_inflight_gen[PS4_VK_WORKERS];
+static int              s_vkw_inflight[PS4_VK_WORKERS];
 static int              s_vkw_started;
+
+static uint32_t         s_sec_next_w;
+static uint32_t         s_sec_cur_n;
+static VkCommandBuffer  s_sec_order[PS4_SEC_ORDER_MAX];
+static uint32_t         s_sec_order_n;
+static uint64_t         s_sec_chunks_stat;
+static uint64_t         s_sec_draws_stat;
+
+static inline void ps4_vkw_wait(int w)
+{
+    if (!s_vkw_inflight[w])
+        return;
+    uint32_t g = s_vkw_inflight_gen[w];
+    while (atomic_load_explicit(&s_vkw_done[w], memory_order_acquire) != g)
+        _mm_pause();
+    s_vkw_inflight[w] = 0;
+}
+
+static void ps4_sec_record(const SecCbJob *j)
+{
+    VkCommandBuffer cb = j->cb;
+    VkCommandBufferInheritanceRenderingInfo iri;
+    VkCommandBufferInheritanceInfo ii;
+    VkCommandBufferBeginInfo bi;
+    DynState w_dyn;
+    int w_dyn_valid = 0;
+    VkDescriptorSet w_last_tset = VK_NULL_HANDLE;
+    uint32_t w_last_dyn_off[3] = { 0, 0, 0 };
+    int w_desc0_valid = 0;
+    int w_ib_bound = 0;
+    uint32_t w_last_vb_nbind = 0;
+    VkBuffer w_last_vb_buf[NV2A_VS_MAX_INPUTS];
+    VkDeviceSize w_last_vb_off[NV2A_VS_MAX_INPUTS];
+    uint32_t i;
+
+    memset(&iri, 0, sizeof iri);
+    iri.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
+    iri.colorAttachmentCount = 1;
+    iri.pColorAttachmentFormats = &j->color_fmt;
+    iri.depthAttachmentFormat = j->depth_fmt;
+    iri.stencilAttachmentFormat = j->stencil_fmt;
+    iri.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    memset(&ii, 0, sizeof ii);
+    ii.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    ii.pNext = &iri;
+
+    memset(&bi, 0, sizeof bi);
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+             | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    bi.pInheritanceInfo = &ii;
+
+    vkBeginCommandBuffer(cb, &bi);
+    for (i = 0; i < j->count; i++) {
+        const SecDrawCmd *c = &j->cmds[i];
+        const DynState *n = &c->dyn;
+#define WDYN(cond) (!w_dyn_valid || (cond))
+        if (WDYN(n->pso != w_dyn.pso))
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, n->pso);
+        if (WDYN(n->ztest != w_dyn.ztest))
+            vkCmdSetDepthTestEnable(cb, n->ztest);
+        if (WDYN(n->zwrite != w_dyn.zwrite))
+            vkCmdSetDepthWriteEnable(cb, n->zwrite);
+        if (WDYN(n->zcmp != w_dyn.zcmp))
+            vkCmdSetDepthCompareOp(cb, n->zcmp);
+        if (WDYN(n->stest != w_dyn.stest))
+            vkCmdSetStencilTestEnable(cb, n->stest);
+        if (WDYN(memcmp(n->sop, w_dyn.sop, sizeof n->sop) || n->scmp != w_dyn.scmp))
+            vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK, n->sop[0], n->sop[1],
+                              n->sop[2], n->scmp);
+        if (WDYN(n->srmask != w_dyn.srmask))
+            vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, n->srmask);
+        if (WDYN(n->swmask != w_dyn.swmask))
+            vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, n->swmask);
+        if (WDYN(n->sref != w_dyn.sref))
+            vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, n->sref);
+        if (WDYN(memcmp(&n->slope, &w_dyn.slope, sizeof n->slope))) {
+            vkCmdSetDepthBiasEnable(cb, n->slope != 0.0f ? VK_TRUE : VK_FALSE);
+            vkCmdSetDepthBias(cb, 0.0f, 0.0f, n->slope);
+        }
+        if (WDYN(n->vw != w_dyn.vw || n->vh != w_dyn.vh)) {
+            VkViewport vp;
+            vp.x = 0.0f;
+            vp.y = (float)n->vh;
+            vp.width = (float)n->vw;
+            vp.height = -(float)n->vh;
+            vp.minDepth = 0.0f;
+            vp.maxDepth = 1.0f;
+            vkCmdSetViewport(cb, 0, 1, &vp);
+        }
+        if (WDYN(memcmp(&n->sr, &w_dyn.sr, sizeof n->sr)))
+            vkCmdSetScissor(cb, 0, 1, &n->sr);
+        if (WDYN(n->front != w_dyn.front))
+            vkCmdSetFrontFace(cb, n->front);
+        if (WDYN(n->cull != w_dyn.cull))
+            vkCmdSetCullMode(cb, n->cull);
+        if (WDYN(memcmp(n->bf, w_dyn.bf, sizeof n->bf)))
+            vkCmdSetBlendConstants(cb, n->bf);
+#undef WDYN
+        w_dyn = *n;
+        w_dyn_valid = 1;
+
+        if (!w_desc0_valid
+                || c->dyn_off[0] != w_last_dyn_off[0]
+                || c->dyn_off[1] != w_last_dyn_off[1]
+                || c->dyn_off[2] != w_last_dyn_off[2]) {
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_playout, 0, 1,
+                                    &s_set0, 3, c->dyn_off);
+            w_last_dyn_off[0] = c->dyn_off[0];
+            w_last_dyn_off[1] = c->dyn_off[1];
+            w_last_dyn_off[2] = c->dyn_off[2];
+            w_desc0_valid = 1;
+        }
+        if (c->tset != w_last_tset) {
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_playout, 1, 1,
+                                    &c->tset, 0, NULL);
+            w_last_tset = c->tset;
+        }
+        if (w_last_vb_nbind != c->vb_nbind
+                || memcmp(w_last_vb_buf, c->vb_buf, (size_t)c->vb_nbind * sizeof(VkBuffer)) != 0
+                || memcmp(w_last_vb_off, c->vb_off, (size_t)c->vb_nbind * sizeof(VkDeviceSize)) != 0) {
+            vkCmdBindVertexBuffers(cb, 0, c->vb_nbind, c->vb_buf, c->vb_off);
+            w_last_vb_nbind = c->vb_nbind;
+            memcpy(w_last_vb_buf, c->vb_buf, (size_t)c->vb_nbind * sizeof(VkBuffer));
+            memcpy(w_last_vb_off, c->vb_off, (size_t)c->vb_nbind * sizeof(VkDeviceSize));
+        }
+        if (!w_ib_bound) {
+            vkCmdBindIndexBuffer(cb, s_ring[RING_IB].buf, 0, VK_INDEX_TYPE_UINT32);
+            w_ib_bound = 1;
+        }
+        if (c->p2l_dst) {
+            enum nv2a_topology dtopo;
+            (void)nv2a_prim_to_list(c->p2l_prim, c->p2l_src, c->p2l_cnt,
+                                    c->p2l_lo, c->p2l_dst, &dtopo);
+        }
+        vkCmdDrawIndexed(cb, c->nidx, 1, c->first_index, c->base_vertex, 0);
+        if (c->zb_split) {
+            uint32_t doff[3] = { c->dyn_off[0], c->uo_plain, c->dyn_off[2] };
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_playout, 0, 1,
+                                    &s_set0, 3, doff);
+            w_last_dyn_off[1] = c->uo_plain;
+            vkCmdSetCullMode(cb, VK_CULL_MODE_FRONT_BIT);
+            w_dyn.cull = VK_CULL_MODE_FRONT_BIT;
+            vkCmdDrawIndexed(cb, c->nidx, 1, c->first_index, c->base_vertex, 0);
+        }
+    }
+    vkEndCommandBuffer(cb);
+}
+
+static void ps4_sec_dispatch_cur(void)
+{
+    uint32_t w = s_sec_next_w;
+    uint32_t fi = s_fi;
+    uint32_t used;
+    if (!s_sec_cur_n)
+        return;
+    used = s_vkw_sec_used[w][fi];
+    if (used >= PS4_SEC_CBS_FRAME) {
+        /* Extreme fallback: wait & execute pending, then reuse slot 0. */
+        ps4_vkw_wait(0);
+        ps4_vkw_wait(1);
+        if (s_sec_order_n) {
+            vkCmdExecuteCommands(s_cmd, s_sec_order_n, s_sec_order);
+            s_sec_chunks_stat += s_sec_order_n;
+            s_sec_order_n = 0;
+        }
+        SecCbJob inline_j = {
+            .cb = s_vkw_sec_cb_f[w][fi][0],
+            .color_fmt = s_sec_color_fmt,
+            .depth_fmt = s_sec_depth_fmt,
+            .stencil_fmt = s_sec_stencil_fmt,
+            .count = s_sec_cur_n,
+            .cmds = s_sec_buf[w],
+        };
+        ps4_sec_record(&inline_j);
+        vkCmdExecuteCommands(s_cmd, 1, &inline_j.cb);
+        s_sec_chunks_stat++;
+        s_sec_draws_stat += s_sec_cur_n;
+        s_sec_cur_n = 0;
+        return;
+    }
+    VkCommandBuffer cb = s_vkw_sec_cb_f[w][fi][used];
+    s_vkw_sec_used[w][fi] = used + 1u;
+
+    s_vkw_sec_job[w].cb = cb;
+    s_vkw_sec_job[w].color_fmt = s_sec_color_fmt;
+    s_vkw_sec_job[w].depth_fmt = s_sec_depth_fmt;
+    s_vkw_sec_job[w].stencil_fmt = s_sec_stencil_fmt;
+    s_vkw_sec_job[w].count = s_sec_cur_n;
+    s_vkw_sec_job[w].cmds = s_sec_buf[w];
+    s_vkw_job_kind[w] = VKW_JOB_SECCB;
+
+    uint32_t g = atomic_load_explicit(&s_vkw_gen[w], memory_order_relaxed) + 1u;
+    s_vkw_inflight_gen[w] = g;
+    s_vkw_inflight[w] = 1;
+    atomic_store_explicit(&s_vkw_gen[w], g, memory_order_release);
+
+    s_sec_order[s_sec_order_n++] = cb;
+    s_sec_draws_stat += s_sec_cur_n;
+    s_sec_cur_n = 0;
+    s_sec_next_w = 1u - w;
+}
+
+static void ps4_sec_flush_pass(void)
+{
+    uint64_t _t0, _t1;
+    if (!s_sec_pass_on)
+        return;
+    _t0 = now_ns();
+    if (s_sec_cur_n > 0)
+        ps4_sec_dispatch_cur();
+    ps4_vkw_wait(0);
+    ps4_vkw_wait(1);
+    _t1 = now_ns();
+    s_spl_sf_wait += _t1 - _t0;
+    if (s_sec_order_n > 0) {
+        vkCmdExecuteCommands(s_cmd, s_sec_order_n, s_sec_order);
+        s_sec_chunks_stat += s_sec_order_n;
+        s_sec_order_n = 0;
+    }
+    s_spl_sf += now_ns() - _t0;
+    s_dyn_valid = 0;
+    s_last_tset = VK_NULL_HANDLE;
+    s_desc0_valid = 0;
+    s_ib_bound = 0;
+    s_last_vb_nbind = 0;
+    s_sec_pass_on = 0;
+}
+
+static void ps4_sec_reset_frame(uint32_t fi)
+{
+    int w;
+    if (!s_vkw_started || fi >= PS4_SEC_MAX_FRAMES)
+        return;
+    for (w = 0; w < PS4_VK_WORKERS; w++) {
+        ps4_vkw_wait(w);
+        if (s_vkw_pool_f[w][fi])
+            vkResetCommandPool(s_dev, s_vkw_pool_f[w][fi], 0);
+        s_vkw_sec_used[w][fi] = 0;
+    }
+}
 
 static void *ps4_vkw_main(void *arg)
 {
@@ -2500,8 +2865,12 @@ static void *ps4_vkw_main(void *arg)
         }
         idle_spins = 0;
         seen = g;
-        VtxGatherJob j = s_vkw_job[idx];
-        nv2a_vtx_gather(j.d, j.slot, j.nf4, j.lo, j.count, j.inl, j.mem, j.dst);
+        if (s_vkw_job_kind[idx] == VKW_JOB_SECCB) {
+            ps4_sec_record(&s_vkw_sec_job[idx]);
+        } else {
+            VtxGatherJob j = s_vkw_job[idx];
+            nv2a_vtx_gather(j.d, j.slot, j.nf4, j.lo, j.count, j.inl, j.mem, j.dst);
+        }
         atomic_store_explicit(&s_vkw_done[idx], g, memory_order_release);
     }
     return NULL;
@@ -2509,31 +2878,37 @@ static void *ps4_vkw_main(void *arg)
 
 static void ps4_vtx_workers_init(void)
 {
-    int i;
+    int i, f;
     const char *env = getenv("RECOMP_PS4_VTX_WORKERS");
+    const char *sec_env = getenv("RECOMP_PS4_SEC_CB");
     if (s_vkw_started || (env && env[0] == '0'))
         return;
     s_vkw_started = 1;
+    s_sec_enabled = !(sec_env && sec_env[0] == '0') && (s_frames <= PS4_SEC_MAX_FRAMES);
     for (i = 0; i < PS4_VK_WORKERS; i++) {
-        VkCommandPoolCreateInfo cp;
-        VkCommandBufferAllocateInfo ca;
-        memset(&cp, 0, sizeof cp);
-        cp.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        cp.queueFamilyIndex = C->qfam;
-        if (vkCreateCommandPool(s_dev, &cp, NULL, &s_vkw_pool[i]) == VK_SUCCESS) {
-            memset(&ca, 0, sizeof ca);
-            ca.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-            ca.commandPool = s_vkw_pool[i];
-            ca.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
-            ca.commandBufferCount = 1;
-            vkAllocateCommandBuffers(s_dev, &ca, &s_vkw_sec_cb[i]);
+        for (f = 0; f < (int)s_frames && f < PS4_SEC_MAX_FRAMES; f++) {
+            VkCommandPoolCreateInfo cp;
+            VkCommandBufferAllocateInfo ca;
+            memset(&cp, 0, sizeof cp);
+            cp.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            cp.queueFamilyIndex = C->qfam;
+            if (vkCreateCommandPool(s_dev, &cp, NULL, &s_vkw_pool_f[i][f]) == VK_SUCCESS) {
+                memset(&ca, 0, sizeof ca);
+                ca.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                ca.commandPool = s_vkw_pool_f[i][f];
+                ca.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+                ca.commandBufferCount = PS4_SEC_CBS_FRAME;
+                vkAllocateCommandBuffers(s_dev, &ca, s_vkw_sec_cb_f[i][f]);
+            }
+            s_vkw_sec_used[i][f] = 0;
         }
         atomic_store_explicit(&s_vkw_gen[i], 0, memory_order_relaxed);
         atomic_store_explicit(&s_vkw_done[i], 0, memory_order_relaxed);
         pthread_create(&s_vkw_thr[i], NULL, ps4_vkw_main, (void *)(uintptr_t)i);
     }
-    ps4_log("[PS4-VK] Multi-threaded vertex & secondary-CB worker pool ACTIVE (cores 2 & 3)\n");
+    ps4_log("[PS4-VK] Core 2/3 worker pool ACTIVE (sec_cb=%d, frames=%u, cbs/f=%u, chunk=%u)\n",
+            s_sec_enabled, s_frames, PS4_SEC_CBS_FRAME, PS4_SEC_CHUNK_CAP);
 }
 
 static void ps4_vtx_gather_parallel(const struct nv2a_pb_draw *d, const int *slot, int nf4,
@@ -2544,6 +2919,10 @@ static void ps4_vtx_gather_parallel(const struct nv2a_pb_draw *d, const int *slo
         nv2a_vtx_gather(d, slot, nf4, lo, count, inl, mem, dst);
         return;
     }
+    ps4_vkw_wait(0);
+    ps4_vkw_wait(1);
+    s_vkw_job_kind[0] = VKW_JOB_GATHER;
+    s_vkw_job_kind[1] = VKW_JOB_GATHER;
     uint32_t s0 = count / 3u;
     uint32_t s1 = (count * 2u) / 3u;
     size_t vf_stride = (size_t)nf4 * 4u; /* floats per vertex */
@@ -3012,6 +3391,8 @@ static float       s_sb_zbias[4];
 static uint64_t    s_sb_rhash[4];
 static const struct nv2a_texrep_hdr_gain *s_sb_hgain[4];
 static int         s_sb_solo[4];
+static uint32_t    s_sb_lo[4];
+static uint32_t    s_sb_hi[4];
 static uint32_t    s_sb_rt_mask;
 static uint32_t    s_sb_rt_seq;
 #endif
@@ -6401,6 +6782,28 @@ static const char s_vs_reduce_glsl[] =
     "}\n";
 /* q.xy host texels per guest texel (1.5, 2, 3...), a part-covered host
  * texel counted by its share; q.z: alpha reads 1 (a 16-bit surface). */
+#if defined(__ORBIS__) || defined(PS4)
+static const char s_fs_reduce_glsl[] =
+    "#version 450\n"
+    "layout(set = 0, binding = 0) uniform sampler2D src;\n"
+    "layout(push_constant) uniform Q { vec4 q; } pq;\n"
+    "layout(location = 0) out vec4 o_color;\n"
+    "void main() {\n"
+    "    vec2 inv_sz = vec2(1.0) / vec2(textureSize(src, 0));\n"
+    "    vec2 uv = (gl_FragCoord.xy * pq.q.xy) * inv_sz;\n"
+    "    vec2 off = pq.q.xy * 0.25 * inv_sz;\n"
+    "    vec2 lo = inv_sz * 0.5;\n"
+    "    vec2 hi = vec2(1.0) - lo;\n"
+    "    vec4 sum = 0.25 * (\n"
+    "        texture(src, clamp(uv + vec2(-off.x, -off.y), lo, hi)) +\n"
+    "        texture(src, clamp(uv + vec2( off.x, -off.y), lo, hi)) +\n"
+    "        texture(src, clamp(uv + vec2(-off.x,  off.y), lo, hi)) +\n"
+    "        texture(src, clamp(uv + vec2( off.x,  off.y), lo, hi))\n"
+    "    );\n"
+    "    if (pq.q.z != 0.0) sum.a = 1.0;\n"
+    "    o_color = sum;\n"
+    "}\n";
+#else
 static const char s_fs_reduce_glsl[] =
     "#version 450\n"
     "layout(set = 0, binding = 0) uniform sampler2D src;\n"
@@ -6423,6 +6826,7 @@ static const char s_fs_reduce_glsl[] =
     "    if (pq.q.z != 0.0) sum.a = 1.0;\n"
     "    o_color = sum;\n"
     "}\n";
+#endif
 static VkPipelineLayout s_reduce_layout;
 static VkPipeline       s_reduce_pso;
 
@@ -6931,42 +7335,89 @@ static VkDescriptorSet texture_set(const VkImageView v[4], const VkSampler s[4])
     return set;
 }
 
-/* One constant block into the uniform ring, unless it is the last placed. */
-static uint32_t s_umemo_c_gen;
+/* One constant block into the uniform ring, 16-slot cache. */
+static inline uint32_t ubo_hash_bytes(const void *p, uint32_t n)
+{
+    const uint32_t *w = (const uint32_t *)p;
+    uint32_t i, nw = n >> 2, h = 2166136261u;
+    for (i = 0; i < nw; i++)
+        h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+
+static int ubo_place_vs(const void *p, uint16_t c_lo, uint16_t c_hi, VkDeviceSize *off)
+{
+    extern uint32_t g_nv2a_vsh_c_gen;
+    uint32_t cg = g_nv2a_vsh_c_gen;
+    uint32_t i, slot;
+    void *dst;
+
+    for (i = 0; i < UMEMO_SLOTS; i++) {
+        if (s_umemo.valid[0][i] && s_umemo.vs_gen[i] == cg
+                && s_umemo.vs_lo[i] <= c_lo && s_umemo.vs_hi[i] >= c_hi) {
+            *off = s_umemo.off[0][i];
+            return 1;
+        }
+    }
+    dst = ring_alloc(RING_UB, VS_C_BYTES, s_ubo_align, off);
+    if (!dst)
+        return 0;
+    if (c_lo < c_hi && c_hi <= NV2A_VS_MAX_CONSTANTS) {
+        size_t boff = (size_t)c_lo * 16u;
+        size_t blen = (size_t)(c_hi - c_lo) * 16u;
+        memcpy((uint8_t *)dst + boff, (const uint8_t *)p + boff, blen);
+    } else {
+        memcpy(dst, p, VS_C_BYTES);
+        c_lo = 0;
+        c_hi = NV2A_VS_MAX_CONSTANTS;
+    }
+    slot = s_umemo.next[0];
+    s_umemo.next[0] = (slot + 1u) & (UMEMO_SLOTS - 1u);
+    s_umemo.off[0][slot] = *off;
+    s_umemo.vs_gen[slot] = cg;
+    s_umemo.vs_lo[slot] = c_lo;
+    s_umemo.vs_hi[slot] = c_hi;
+    s_umemo.valid[0][slot] = 1;
+    return 1;
+}
 
 static int ubo_place(int which, const void *p, uint32_t n, VkDeviceSize *off)
 {
-    uint8_t *memo = which == 0 ? s_umemo.vs : which == 1 ? s_umemo.vp : s_umemo.ps;
     void *dst;
+    uint32_t i, slot;
 
-    if (which == 0) {
-        extern uint32_t g_nv2a_vsh_c_gen;
-        uint32_t cg = g_nv2a_vsh_c_gen;
-        if (s_umemo.valid[0] && s_umemo_c_gen == cg) {
-            *off = s_umemo.off[0];
-            return 1;
-        }
-        dst = ring_alloc(RING_UB, n, s_ubo_align, off);
-        if (!dst)
-            return 0;
-        memcpy(dst, p, n);
-        s_umemo.off[0] = *off;
-        s_umemo.valid[0] = 1;
-        s_umemo_c_gen = cg;
+    if (which == 0)
+        return ubo_place_vs(p, 0, NV2A_VS_MAX_CONSTANTS, off);
+
+    size_t stride = which == 1 ? sizeof(struct nv2a_vp_consts) : sizeof(VkPsConsts);
+    uint8_t *base = which == 1 ? &s_umemo.vp[0][0] : &s_umemo.ps[0][0];
+    /* MRU fast path: skip FNV-1a hash when identical to the last draw. */
+    slot = s_umemo.last[which];
+    if (s_umemo.valid[which][slot]
+            && !memcmp(base + (size_t)slot * stride, p, n)) {
+        *off = s_umemo.off[which][slot];
         return 1;
     }
-
-    if (s_umemo.valid[which] && !memcmp(memo, p, n)) {
-        *off = s_umemo.off[which];
-        return 1;
+    uint32_t h = ubo_hash_bytes(p, n);
+    for (i = 0; i < UMEMO_SLOTS; i++) {
+        if (s_umemo.valid[which][i] && s_umemo.hash[which][i] == h
+                && !memcmp(base + (size_t)i * stride, p, n)) {
+            s_umemo.last[which] = i;
+            *off = s_umemo.off[which][i];
+            return 1;
+        }
     }
     dst = ring_alloc(RING_UB, n, s_ubo_align, off);
     if (!dst)
         return 0;
     memcpy(dst, p, n);
-    memcpy(memo, p, n);
-    s_umemo.off[which] = *off;
-    s_umemo.valid[which] = 1;
+    slot = s_umemo.next[which];
+    s_umemo.next[which] = (slot + 1u) & (UMEMO_SLOTS - 1u);
+    s_umemo.last[which] = slot;
+    memcpy(base + (size_t)slot * stride, p, n);
+    s_umemo.hash[which][slot] = h;
+    s_umemo.off[which][slot] = *off;
+    s_umemo.valid[which][slot] = 1;
     return 1;
 }
 
@@ -7552,6 +8003,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         return;
     }
     uint32_t vs_hash = 0;
+    uint16_t vs_c_lo = 0, vs_c_hi = NV2A_VS_MAX_CONSTANTS;
     if (d->program) {
         VsEntry *e = vs_cache();
         s_draws_prog++;
@@ -7561,6 +8013,8 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         }
         vmod = e->mod;
         vs_hash = e->hash;
+        vs_c_lo = e->const_lo;
+        vs_c_hi = e->const_hi;
         {
             uint32_t m = e->inputs;
             while (m) {
@@ -7581,12 +8035,47 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         return;
     }
     SPM(VKS_SURFACE);
-    build_stages();
-    nv2a_ps_consts_fill(v, s_stage, &pc.b);
 #if defined(__ORBIS__) || defined(PS4)
+    uint64_t _d_t0 = now_ns(), _d_t1 = _d_t0, _d_t2 = _d_t0;
+#endif
+    build_stages();
+#if defined(__ORBIS__) || defined(PS4)
+    {
+        static struct nv2a_ps_consts s_pc_b_cache;
+        static uint32_t s_pc_v_key[22];
+        static uint32_t s_pc_st_key[4][4];
+        static int s_pc_b_valid;
+        uint32_t vkey[22];
+        uint32_t stkey[4][4];
+        memcpy(&vkey[0],  v->rc_f0, 32);
+        memcpy(&vkey[8],  v->rc_f1, 32);
+        vkey[16] = v->rc_sf[0];
+        vkey[17] = v->rc_sf[1];
+        vkey[18] = v->fog_color;
+        vkey[19] = (uint32_t)v->atest_ref;
+        vkey[20] = (uint32_t)v->atest_enable;
+        vkey[21] = (uint32_t)v->atest_func;
+        for (k = 0; k < 4; k++) {
+            stkey[k][0] = (uint32_t)s_stage[k].mode;
+            stkey[k][1] = (uint32_t)s_stage[k].color;
+            stkey[k][2] = (uint32_t)s_stage[k].width;
+            stkey[k][3] = (uint32_t)s_stage[k].height;
+        }
+        if (!s_pc_b_valid
+                || memcmp(vkey, s_pc_v_key, sizeof vkey) != 0
+                || memcmp(stkey, s_pc_st_key, sizeof stkey) != 0) {
+            nv2a_ps_consts_fill(v, s_stage, &s_pc_b_cache);
+            memcpy(s_pc_v_key, vkey, sizeof vkey);
+            memcpy(s_pc_st_key, stkey, sizeof stkey);
+            s_pc_b_valid = 1;
+        }
+        pc.b = s_pc_b_cache;
+    }
     if (!g_ps4_dbg_atest) pc.b.alpha_test_enable = 0u;
     else if (pc.b.alpha_test_enable && g_ps4_dbg_a0_mode) pc.b.alpha_test_enable = 3u;
     if (g_ps4_dbg_pink) pc.b.fog_enable = 0x50494E4Bu;
+#else
+    nv2a_ps_consts_fill(v, s_stage, &pc.b);
 #endif
     float host_bias = nv2a_host_lod_bias();   /* RECOMP_GFX_LOD_BIAS; 0 by default */
     /* BO-171: a cut-out draw (alpha test) takes no negative host bias: a
@@ -7649,6 +8138,28 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
     SPM(VKS_FS);
     nv2a_idx_range(d->idx, d->idx_count, &lo, &hi);
     count = hi - lo + 1;
+#if defined(__ORBIS__) || defined(PS4)
+    {
+        uint32_t pn = d->idx_count;
+        switch (d->prim) {
+        case NV_PRIM_POINTS:         topo = NV2A_TOPO_POINTS;    nidx = pn; break;
+        case NV_PRIM_LINES:          topo = NV2A_TOPO_LINES;     nidx = pn & ~1u; break;
+        case NV_PRIM_LINE_STRIP:     topo = NV2A_TOPO_LINES;     nidx = pn > 1u ? (pn - 1u) * 2u : 0u; break;
+        case NV_PRIM_LINE_LOOP:      topo = NV2A_TOPO_LINES;     nidx = pn > 1u ? (pn - 1u) * 2u + (pn > 2u ? 2u : 0u) : 0u; break;
+        case NV_PRIM_TRIANGLES:      topo = NV2A_TOPO_TRIANGLES; nidx = (pn / 3u) * 3u; break;
+        case NV_PRIM_TRIANGLE_STRIP:
+        case NV_PRIM_TRIANGLE_FAN:
+        case NV_PRIM_POLYGON:        topo = NV2A_TOPO_TRIANGLES; nidx = pn > 2u ? (pn - 2u) * 3u : 0u; break;
+        case NV_PRIM_QUADS:          topo = NV2A_TOPO_TRIANGLES; nidx = (pn / 4u) * 6u; break;
+        case NV_PRIM_QUAD_STRIP:     topo = NV2A_TOPO_TRIANGLES; nidx = pn > 3u ? ((pn - 2u) / 2u) * 6u : 0u; break;
+        default:                     topo = NV2A_TOPO_NONE;      nidx = 0u; break;
+        }
+    }
+    if (!nidx) {
+        s_draws_skipped++;
+        return;
+    }
+#else
     if (d->idx_count * 3u > idx_cap) {
         uint32_t *grown = (uint32_t *)realloc(idx, (size_t)d->idx_count * 12u);
         if (!grown) {
@@ -7663,6 +8174,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         s_draws_skipped++;
         return;
     }
+#endif
     /* BO-385: a line one guest pixel wide at any render scale, as two
      * triangles a segment through vs_pass (nv2a_lines_expand), as Metal;
      * wideLines is optional and not on every device this runs on. */
@@ -7697,6 +8209,10 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         }
     }
     SPM(VKS_VPC);
+#if defined(__ORBIS__) || defined(PS4)
+    _d_t1 = now_ns();
+    s_spl_st += _d_t1 - _d_t0;
+#endif
     /* Textures before the pass: a self copy or a layout change is outside
      * one. */
     {
@@ -7718,9 +8234,21 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
 #if defined(__ORBIS__) || defined(PS4)
         uint32_t cur_ep = tex_epoch();
         if (s_rt_dirty_mask != s_sb_rt_mask || (uint32_t)s_rt_seq != s_sb_rt_seq) {
-            /* Invalidate cached stage binds only if a dirty RT changed. */
+            /* Only invalidate a cached normal-texture stage if a newly-dirty RT
+             * actually overlaps that texture's physical memory range. */
             if (s_rt_dirty_mask != s_sb_rt_mask) {
-                s_sb_valid[0] = s_sb_valid[1] = s_sb_valid[2] = s_sb_valid[3] = 0;
+                uint32_t dm = s_rt_dirty_mask;
+                while (dm) {
+                    uint32_t ri = (uint32_t)__builtin_ctz(dm);
+                    dm &= dm - 1u;
+                    RenderTarget *drt = &s_rt[ri];
+                    uint32_t rlo = drt->addr & 0x07FFFFFFu;
+                    uint32_t rhi = rlo + (uint32_t)drt->pitch * drt->h;
+                    for (uint32_t sk = 0; sk < 4u; sk++) {
+                        if (s_sb_valid[sk] && s_sb_hi[sk] > rlo && s_sb_lo[sk] < rhi)
+                            s_sb_valid[sk] = 0;
+                    }
+                }
                 s_sb_rt_mask = s_rt_dirty_mask;
             }
             s_sb_rt_seq = (uint32_t)s_rt_seq;
@@ -7803,6 +8331,13 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
                 s_sb_rhash[k] = s_bind_rhash;
                 s_sb_hgain[k] = s_bind_hgain;
                 s_sb_solo[k]  = s_bind_solo;
+                {
+                    uint32_t t_lo = t->offset & 0x07FFFFFFu;
+                    uint32_t t_sz = (t->valid && (uint64_t)t->width * t->height <= TEX_MAX_TEXELS)
+                        ? nv2a_tex_extent(t->color, t->width, t->height, t->pitch, t->levels) : 0u;
+                    s_sb_lo[k] = t_lo;
+                    s_sb_hi[k] = t_lo + t_sz;
+                }
 #endif
             }
         }
@@ -7869,6 +8404,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
     uint32_t cmp_mask = 0;
     int      vraw_any_zc = 0;
     int      vraw_has_ring_copy = 0;
+    int32_t  draw_base_vtx = 0;
     s_cur_vraw_nbind = 0;
     if (g_ps4_dbg_vraw && !wide && !d->inline_data && nf4 > 0 && count > 0) {
         int ok = 1;
@@ -7880,6 +8416,60 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         uint32_t bmax[NV2A_VS_MAX_INPUTS];
         uint8_t nbind = 0;
 
+#define PS4_VRAW_CACHE_SLOTS 16u
+        static struct {
+            int        valid;
+            int        ok;
+            uint32_t   nf4;
+            int        prog;
+            VertexAttr attr[NV2A_VS_MAX_INPUTS];
+            uint8_t    fmts[NV2A_VS_MAX_INPUTS];
+            uint8_t    binds[NV2A_VS_MAX_INPUTS];
+            uint8_t    offs[NV2A_VS_MAX_INPUTS];
+            uint16_t   bstrides[NV2A_VS_MAX_INPUTS];
+            uint32_t   bmin[NV2A_VS_MAX_INPUTS];
+            uint32_t   bmax[NV2A_VS_MAX_INPUTS];
+            uint8_t    nbind;
+            uint32_t   cmp_mask;
+        } s_vraw_cache[PS4_VRAW_CACHE_SLOTS];
+        static uint32_t s_vraw_last;
+        static uint32_t s_vraw_next;
+
+        int vc_hit = 0;
+        uint32_t vc_slot = s_vraw_last;
+        for (uint32_t vi = 0; vi < PS4_VRAW_CACHE_SLOTS; vi++) {
+            uint32_t s = (s_vraw_last + vi) & (PS4_VRAW_CACHE_SLOTS - 1u);
+            if (!s_vraw_cache[s].valid)
+                continue;
+            if (s_vraw_cache[s].nf4 != nf4 || s_vraw_cache[s].prog != (prog != 0))
+                continue;
+            int match = 1;
+            for (k = 0; k < nf4; k++) {
+                if (memcmp(&d->attr[slot[k]], &s_vraw_cache[s].attr[k], sizeof(VertexAttr)) != 0) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (match) {
+                vc_hit = 1;
+                vc_slot = s;
+                s_vraw_last = s;
+                break;
+            }
+        }
+        if (vc_hit) {
+            ok = s_vraw_cache[vc_slot].ok;
+            nbind = s_vraw_cache[vc_slot].nbind;
+            cmp_mask = s_vraw_cache[vc_slot].cmp_mask;
+            if (ok && nbind > 0) {
+                memcpy(fmts, s_vraw_cache[vc_slot].fmts, nf4);
+                memcpy(binds, s_vraw_cache[vc_slot].binds, nf4);
+                memcpy(offs, s_vraw_cache[vc_slot].offs, nf4);
+                memcpy(bstrides, s_vraw_cache[vc_slot].bstrides, (size_t)nbind * 2u);
+                memcpy(bmin, s_vraw_cache[vc_slot].bmin, (size_t)nbind * 4u);
+                memcpy(bmax, s_vraw_cache[vc_slot].bmax, (size_t)nbind * 4u);
+            }
+        } else {
         for (k = 0; k < nf4; k++) {
             const VertexAttr *a = &d->attr[slot[k]];
             uint32_t eb = 0, ea = 4;
@@ -7921,8 +8511,41 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
                 if (rel > 255u) { ok = 0; break; }
                 offs[k] = (uint8_t)rel;
             }
+        }
+        vc_slot = s_vraw_next;
+        s_vraw_next = (s_vraw_next + 1u) & (PS4_VRAW_CACHE_SLOTS - 1u);
+        s_vraw_last = vc_slot;
+        s_vraw_cache[vc_slot].valid = 1;
+        s_vraw_cache[vc_slot].ok = ok;
+        s_vraw_cache[vc_slot].nf4 = nf4;
+        s_vraw_cache[vc_slot].prog = (prog != 0);
+        s_vraw_cache[vc_slot].nbind = nbind;
+        s_vraw_cache[vc_slot].cmp_mask = cmp_mask;
+        for (k = 0; k < nf4; k++)
+            s_vraw_cache[vc_slot].attr[k] = d->attr[slot[k]];
+        if (ok && nbind > 0) {
+            memcpy(s_vraw_cache[vc_slot].fmts, fmts, nf4);
+            memcpy(s_vraw_cache[vc_slot].binds, binds, nf4);
+            memcpy(s_vraw_cache[vc_slot].offs, offs, nf4);
+            memcpy(s_vraw_cache[vc_slot].bstrides, bstrides, (size_t)nbind * 2u);
+            memcpy(s_vraw_cache[vc_slot].bmin, bmin, (size_t)nbind * 4u);
+            memcpy(s_vraw_cache[vc_slot].bmax, bmax, (size_t)nbind * 4u);
+        }
+        }
+        if (ok && nbind > 0) {
             if (ok && cmp_mask) {
-                VkShaderModule cm = vs_get_cmp(vs_hash, cmp_mask);
+                static uint64_t s_last_cmp_hash;
+                static uint32_t s_last_cmp_mask;
+                static VkShaderModule s_last_cmp_vmod;
+                VkShaderModule cm;
+                if (s_last_cmp_vmod && s_last_cmp_hash == vs_hash && s_last_cmp_mask == cmp_mask) {
+                    cm = s_last_cmp_vmod;
+                } else {
+                    cm = vs_get_cmp(vs_hash, cmp_mask);
+                    s_last_cmp_hash = vs_hash;
+                    s_last_cmp_mask = cmp_mask;
+                    s_last_cmp_vmod = cm;
+                }
                 if (cm) {
                     static int s_cmp_logged;
                     if (!s_cmp_logged) {
@@ -8008,7 +8631,7 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             vf = (float *)ring_alloc(RING_VB, vbytes, 16, &vb_off);
         ip = vf ? ring_alloc(RING_IB, (VkDeviceSize)(wide ? 3u * nidx : nidx) * 4u, 4, &ib_off)
                 : NULL;
-        if (vf && ip && prog && !ubo_place(0, v->c, VS_C_BYTES, &uo[0]))
+        if (vf && ip && prog && !ubo_place_vs(v->c, vs_c_lo, vs_c_hi, &uo[0]))
             ip = NULL;
         if (vf && ip && !ubo_place(1, &vc, VP_C_BYTES, &uo[1]))
             ip = NULL;
@@ -8024,10 +8647,27 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         return;
     }
     if (!prog)
-        uo[0] = s_umemo.valid[0] ? s_umemo.off[0] : 0;
+        uo[0] = s_umemo.valid[0][0] ? s_umemo.off[0][0] : 0;
     SPM(VKS_UBO);
     int skipped_ip = 0;
+#if defined(__ORBIS__) || defined(PS4)
+    uint32_t *p2l_dst_cur = NULL;
+    const uint16_t *p2l_src_cur = NULL;
+#endif
     if (wide) {
+#if defined(__ORBIS__) || defined(PS4)
+        enum nv2a_topology wtopo;
+        if (d->idx_count * 3u > idx_cap) {
+            uint32_t *grown = (uint32_t *)realloc(idx, (size_t)d->idx_count * 12u);
+            if (!grown) {
+                s_draws_skipped++;
+                return;
+            }
+            idx = grown;
+            idx_cap = d->idx_count * 3u;
+        }
+        nidx = nv2a_prim_to_list(d->prim, d->idx, d->idx_count, lo, idx, &wtopo);
+#endif
         nidx = nv2a_lines_expand(d, v, idx, nidx, lo, hi - lo + 1,
                                  (const uint8_t *)xbox_GetMemoryOffset(), vf, (uint32_t *)ip);
         if (!nidx) {
@@ -8070,10 +8710,60 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         /* Delay writing ip until we know whether this draw merges with s_pend,
          * so merged draws write (idx[j] + bv) once without reading back from
          * write-combined GPU ring memory. */
+#if defined(__ORBIS__) || defined(PS4)
+        if (s_sec_p2l_on < 0) {
+            const char *pe = getenv("RECOMP_PS4_SEC_P2L");
+            s_sec_p2l_on = !(pe && pe[0] == '0');
+        }
+        if (!s_pend.active || topo != NV2A_TOPO_TRIANGLES || zb_split) {
+            if (s_sec_pass_on && s_sec_p2l_on) {
+                extern int nv2a_hle_idx_in_ring(const uint16_t *p);
+                if (s_sec_cur_n == 0) {
+                    uint64_t _wt = now_ns();
+                    ps4_vkw_wait((int)s_sec_next_w);
+                    uint64_t _wd = now_ns() - _wt;
+                    s_spl_enq += _wd;
+                    _d_t1 += _wd;
+                    s_sec_raw_used[s_sec_next_w] = 0;
+                }
+                if (nv2a_hle_idx_in_ring(d->idx)) {
+                    p2l_dst_cur = (uint32_t *)ip;
+                    p2l_src_cur = d->idx;
+                } else {
+                    uint32_t ru = s_sec_raw_used[s_sec_next_w];
+                    if (ru + d->idx_count <= PS4_SEC_RAW_IDX_CAP) {
+                        uint16_t *rdst = &s_sec_raw_idx[s_sec_next_w][ru];
+                        memcpy(rdst, d->idx, (size_t)d->idx_count * 2u);
+                        s_sec_raw_used[s_sec_next_w] = ru + d->idx_count;
+                        p2l_dst_cur = (uint32_t *)ip;
+                        p2l_src_cur = rdst;
+                    }
+                }
+            }
+            if (!p2l_dst_cur) {
+                enum nv2a_topology dtopo;
+                (void)nv2a_prim_to_list(d->prim, d->idx, d->idx_count, lo, (uint32_t *)ip, &dtopo);
+            }
+        } else {
+            enum nv2a_topology dtopo;
+            if (d->idx_count * 3u > idx_cap) {
+                uint32_t *grown = (uint32_t *)realloc(idx, (size_t)d->idx_count * 12u);
+                if (!grown) {
+                    s_draws_skipped++;
+                    return;
+                }
+                idx = grown;
+                idx_cap = d->idx_count * 3u;
+            }
+            (void)nv2a_prim_to_list(d->prim, d->idx, d->idx_count, lo, idx, &dtopo);
+            skipped_ip = 1;
+        }
+#else
         if (!s_pend.active || topo != NV2A_TOPO_TRIANGLES || zb_split)
             memcpy(ip, idx, (size_t)nidx * 4u);
         else
             skipped_ip = 1;
+#endif
     }
     SPM(VKS_GATHER);
     tset = texture_set(sview, ssmp);
@@ -8082,6 +8772,10 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         return;
     }
     SPM(VKS_TSET);
+#if defined(__ORBIS__) || defined(PS4)
+    _d_t2 = now_ns();
+    s_spl_prep += _d_t2 - _d_t1;
+#endif
 
     if (!s_pass || s_enc_rt != rt)
         begin_encoder(rt, 0, NULL);
@@ -8154,6 +8848,63 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         int can_merge = (g_ps4_dbg_merge && s_cur_vraw_nbind == 0);
 #else
         int can_merge = 1;
+#endif
+#if defined(__ORBIS__) || defined(PS4)
+        if (s_cur_vraw_nbind) {
+            if (!vraw_has_ring_copy && lo <= 0x7FFFFFFFu) {
+                uint8_t b;
+                int can_base = 1;
+                for (b = 0; b < s_cur_vraw_nbind; b++) {
+                    VkDeviceSize lo_bytes = (VkDeviceSize)lo * (VkDeviceSize)s_cur_vraw_bstride[b];
+                    if (vraw_voff[b] < lo_bytes) {
+                        can_base = 0;
+                        break;
+                    }
+                }
+                if (can_base) {
+                    for (b = 0; b < s_cur_vraw_nbind; b++)
+                        vraw_voff[b] -= (VkDeviceSize)lo * (VkDeviceSize)s_cur_vraw_bstride[b];
+                    draw_base_vtx = (int32_t)lo;
+                }
+            }
+        }
+        /* Secondary-CB fast path: enqueue snapshot for Core 2/3 parallel recording. */
+        if (s_sec_pass_on) {
+            if (s_sec_cur_n == 0)
+                ps4_vkw_wait((int)s_sec_next_w);
+            SecDrawCmd *sc = &s_sec_buf[s_sec_next_w][s_sec_cur_n++];
+            sc->pso = pso;
+            sc->tset = tset;
+            sc->dyn_off[0] = dyn_off[0];
+            sc->dyn_off[1] = dyn_off[1];
+            sc->dyn_off[2] = dyn_off[2];
+            if (s_cur_vraw_nbind) {
+                sc->vb_nbind = s_cur_vraw_nbind;
+                memcpy(sc->vb_buf, vraw_vbuf, (size_t)s_cur_vraw_nbind * sizeof(VkBuffer));
+                memcpy(sc->vb_off, vraw_voff, (size_t)s_cur_vraw_nbind * sizeof(VkDeviceSize));
+            } else {
+                sc->vb_nbind = 1;
+                sc->vb_buf[0] = s_ring[RING_VB].buf;
+                sc->vb_off[0] = vb_off;
+            }
+            sc->nidx = nidx;
+            sc->first_index = (uint32_t)(ib_off >> 2);
+            sc->base_vertex = draw_base_vtx;
+            sc->p2l_dst = p2l_dst_cur;
+            sc->p2l_src = p2l_src_cur;
+            sc->p2l_prim = d->prim;
+            sc->p2l_cnt = d->idx_count;
+            sc->p2l_lo = lo;
+            sc->zb_split = (uint8_t)(zb_split != 0);
+            sc->uo_plain = (uint32_t)uo_plain;
+            sc->dyn = n;
+            if (s_sec_cur_n >= PS4_SEC_CHUNK_CAP) {
+                if (s_sec_order_n >= PS4_SEC_ORDER_MAX)
+                    ps4_sec_flush_pass(), s_sec_pass_on = 1;
+                ps4_sec_dispatch_cur();
+            }
+            goto draw_done;
+        }
 #endif
         if (can_merge && s_pend.active && topo == NV2A_TOPO_TRIANGLES && !zb_split
                 && s_dyn_valid && memcmp(&n, &s_dyn, sizeof n) == 0
@@ -8258,16 +9009,29 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
         s_pend.ib_end = ib_off + (VkDeviceSize)nidx * 4u;
     } else {
 #if defined(__ORBIS__) || defined(PS4)
-        if (s_cur_vraw_nbind)
-            vkCmdBindVertexBuffers(s_cmd, 0, s_cur_vraw_nbind, vraw_vbuf, vraw_voff);
-        else
+        if (s_cur_vraw_nbind) {
+            if (s_last_vb_nbind != s_cur_vraw_nbind
+                    || memcmp(s_last_vb_buf, vraw_vbuf, (size_t)s_cur_vraw_nbind * sizeof(VkBuffer)) != 0
+                    || memcmp(s_last_vb_off, vraw_voff, (size_t)s_cur_vraw_nbind * sizeof(VkDeviceSize)) != 0) {
+                vkCmdBindVertexBuffers(s_cmd, 0, s_cur_vraw_nbind, vraw_vbuf, vraw_voff);
+                s_last_vb_nbind = s_cur_vraw_nbind;
+                memcpy(s_last_vb_buf, vraw_vbuf, (size_t)s_cur_vraw_nbind * sizeof(VkBuffer));
+                memcpy(s_last_vb_off, vraw_voff, (size_t)s_cur_vraw_nbind * sizeof(VkDeviceSize));
+            }
+        } else
 #endif
+        if (s_last_vb_nbind != 1 || s_last_vb_buf[0] != s_ring[RING_VB].buf
+                || s_last_vb_off[0] != vb_off) {
             vkCmdBindVertexBuffers(s_cmd, 0, 1, &s_ring[RING_VB].buf, &vb_off);
+            s_last_vb_nbind = 1;
+            s_last_vb_buf[0] = s_ring[RING_VB].buf;
+            s_last_vb_off[0] = vb_off;
+        }
         if (!s_ib_bound) {
             vkCmdBindIndexBuffer(s_cmd, s_ring[RING_IB].buf, 0, VK_INDEX_TYPE_UINT32);
             s_ib_bound = 1;
         }
-        vkCmdDrawIndexed(s_cmd, nidx, 1, (uint32_t)(ib_off >> 2), 0, 0);
+        vkCmdDrawIndexed(s_cmd, nidx, 1, (uint32_t)(ib_off >> 2), draw_base_vtx, 0);
         if (zb_split) {
             dyn_off[1] = (uint32_t)uo_plain;
             vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_playout, 0, 1,
@@ -8275,10 +9039,13 @@ static void vk_on_draw(const struct nv2a_pb_draw *d)
             s_last_dyn_off[1] = dyn_off[1];
             vkCmdSetCullMode(s_cmd, VK_CULL_MODE_FRONT_BIT);
             s_dyn.cull = VK_CULL_MODE_FRONT_BIT;
-            vkCmdDrawIndexed(s_cmd, nidx, 1, (uint32_t)(ib_off >> 2), 0, 0);
+            vkCmdDrawIndexed(s_cmd, nidx, 1, (uint32_t)(ib_off >> 2), draw_base_vtx, 0);
         }
     }
 draw_done:
+#if defined(__ORBIS__) || defined(PS4)
+    s_spl_enq += now_ns() - _d_t2;
+#endif
     s_draws++;
     s_sn.draws++;
     s_sn.d2 += s_draw_2d != 0;
@@ -9029,6 +9796,9 @@ static void frame_advance(void)
     }
     vkResetCommandPool(s_dev, f->pool, 0);
     f->used = 0;
+#if defined(__ORBIS__) || defined(PS4)
+    ps4_sec_reset_frame(s_fi);
+#endif
     for (k = 0; k < f->ndps; k++)
         vkResetDescriptorPool(s_dev, f->dps[k], 0);
     if (s_hf_pool[s_fi])
@@ -9503,11 +10273,12 @@ static void pc_warm_item(PcJob *J, size_t i, NV2AVshProgram *parsed, char *glsl)
         pthread_mutex_lock(&s_pc_mu);
         e = vs_find(hash);
         pthread_mutex_unlock(&s_pc_mu);
-        if (e || !(mod = vs_build((const uint32_t *)d, (int)(len / 16u), hash, &inputs, parsed,
-                                  glsl, 1)))
+        uint16_t c_lo = 0, c_hi = NV2A_VS_MAX_CONSTANTS;
+        if (e || !(mod = vs_build((const uint32_t *)d, (int)(len / 16u), hash, &inputs,
+                                  &c_lo, &c_hi, parsed, glsl, 1)))
             goto out;
         pthread_mutex_lock(&s_pc_mu);
-        if (vs_find(hash) || !vs_take(hash, vs_kid(d, len), mod, inputs))
+        if (vs_find(hash) || !vs_take(hash, vs_kid(d, len), mod, inputs, c_lo, c_hi))
             e = NULL;                   /* the ack thread was first, or the table is full */
         else
             e = s_vs, __atomic_fetch_add(&J->nb[PC_VS], 1, __ATOMIC_RELAXED);
@@ -10368,6 +11139,7 @@ static void hdr_flip(void)
     s_last_tset = VK_NULL_HANDLE;
     s_desc0_valid = 0;
     s_ib_bound = 0;
+    s_last_vb_nbind = 0;
     tmemo_forget(&s_tmemo);
     /* The targets a flip has shown come back at once, in the new format,
      * at their old size, from the bytes rt_free wrote back. Left to the next
@@ -10568,22 +11340,44 @@ static void vk_on_flip(uint32_t surface_offset, uint32_t pitch)
     s_presents++;
 #if defined(__ORBIS__) || defined(PS4)
     {
-        static uint64_t s_m_draws, s_m_wait_ns, s_m_t0;
+        static uint64_t s_m_draws, s_m_wait_ns, s_m_t0, s_m_sc, s_m_sd;
         if (!s_m_t0) {
             s_m_draws = s_draws;
             s_m_wait_ns = s_frame_wait_ns;
+            s_m_sc = s_sec_chunks_stat;
+            s_m_sd = s_sec_draws_stat;
             s_m_t0 = now_ns();
         } else if ((s_presents % 120u) == 0u) {
             uint64_t now = now_ns();
             uint64_t dt = now - s_m_t0;
-            ps4_log("[PS4-METRIC] #%llu draws/f=%u gpu_wait=%.2fms frame=%.2fms fps=%.1f\n",
+            ps4_log("[PS4-METRIC] #%llu draws/f=%u gpu_wait=%.2fms frame=%.2fms fps=%.1f lod=%s sec_cb=%d sec_chunks/f=%u sec_draws/f=%u\n",
                     (unsigned long long)s_presents,
                     (unsigned)((s_draws - s_m_draws) / 120u),
                     (double)(s_frame_wait_ns - s_m_wait_ns) / 120e6,
                     (double)dt / 120e6,
-                    dt ? (120.0 * 1e9 / (double)dt) : 0.0);
+                    dt ? (120.0 * 1e9 / (double)dt) : 0.0,
+                    g_ps4_dbg_lod == 1 ? "0.6" : g_ps4_dbg_lod == 2 ? "0.4" : "1.0",
+                    s_sec_enabled,
+                    (unsigned)((s_sec_chunks_stat - s_m_sc) / 120u),
+                    (unsigned)((s_sec_draws_stat - s_m_sd) / 120u));
+            {
+                static uint64_t _ps, _pp, _pe, _psf, _psfw;
+                double d_st = (double)(s_spl_st - _ps) / 120e6;
+                double d_pr = (double)(s_spl_prep - _pp) / 120e6;
+                double d_en = (double)(s_spl_enq - _pe) / 120e6;
+                double d_sf = (double)(s_spl_sf - _psf) / 120e6;
+                double d_sw = (double)(s_spl_sf_wait - _psfw) / 120e6;
+                double d_fr = (double)dt / 120e6;
+                double d_out = d_fr - (d_st + d_pr + d_en + d_sf);
+                ps4_log("[PS4-SPLIT]  #%llu st=%.2fms prep=%.2fms enq=%.2fms sec=%.2fms(wait=%.2f) out=%.2fms\n",
+                        (unsigned long long)s_presents, d_st, d_pr, d_en, d_sf, d_sw, d_out);
+                _ps = s_spl_st; _pp = s_spl_prep; _pe = s_spl_enq;
+                _psf = s_spl_sf; _psfw = s_spl_sf_wait;
+            }
             s_m_draws = s_draws;
             s_m_wait_ns = s_frame_wait_ns;
+            s_m_sc = s_sec_chunks_stat;
+            s_m_sd = s_sec_draws_stat;
             s_m_t0 = now;
         }
     }

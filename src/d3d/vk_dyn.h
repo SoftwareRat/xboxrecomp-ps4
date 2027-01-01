@@ -82,6 +82,7 @@ extern "C" {
     X(vkCmdEndQuery) \
     X(vkCmdEndRendering) \
     X(vkCmdEndRenderingKHR) \
+    X(vkCmdExecuteCommands) \
     X(vkCmdPipelineBarrier) \
     X(vkCmdPipelineBarrier2) \
     X(vkCmdPushConstants) \
@@ -240,6 +241,7 @@ int xr_android_vk_driver_failed(void);
 #define vkCmdEndQuery xr_vkCmdEndQuery
 #define vkCmdEndRendering xr_vkCmdEndRendering
 #define vkCmdEndRenderingKHR xr_vkCmdEndRenderingKHR
+#define vkCmdExecuteCommands xr_vkCmdExecuteCommands
 #define vkCmdPipelineBarrier xr_vkCmdPipelineBarrier
 #define vkCmdPipelineBarrier2 xr_vkCmdPipelineBarrier2
 #define vkCmdPushConstants xr_vkCmdPushConstants

@@ -115,26 +115,20 @@ static int surface_hits_image(uint32_t base, uint32_t bytes)
  * in ordinary RAM (Wreckless renders to the tiled alias of physical
  * 0x01954000) keep the first path and are unaffected.
  */
-static uint32_t dma_resolve(uint32_t offset)
+static uint32_t s_contig_end_cached;
+
+static inline uint32_t dma_resolve(uint32_t offset)
 {
     extern uint32_t xbox_ContiguousAllocatedBytes(void);
 
-    /* Did this runtime hand the offset out as contiguous memory? Then the
-     * bytes live in the window, and that is not a guess: the arena is a bump
-     * allocator from XBOX_CONTIG_BASE, so everything below its high-water
-     * mark is memory some MmAllocateContiguousMemory call returned. The
-     * title's own writes go through the window, so the executor's must too.
-     *
-     * Checking this BEFORE the image test is the whole point. The image test
-     * only catches an offset that would land on the title's code, and whether
-     * it does is an accident of where the image happens to end: Half-Life 2's
-     * colour surface is physical 0x00A6C000, which clears the image by 700 KB.
-     * So it looked like an ordinary VA, and the executor cleared 1.2 MB of
-     * black straight through the guest heap -- which faulted the title three
-     * frames later on a pointer that had been overwritten, while the real
-     * framebuffer at 0x80A6C000 stayed untouched and the screen stayed black. */
-    if (offset < xbox_ContiguousAllocatedBytes())
+    if (offset < s_contig_end_cached)
         return XBOX_CONTIG_BASE + offset;
+    {
+        uint32_t cur = xbox_ContiguousAllocatedBytes();
+        s_contig_end_cached = cur;
+        if (offset < cur)
+            return XBOX_CONTIG_BASE + offset;
+    }
     if (!surface_hits_image(offset, 1))
         return offset;
     if ((uint64_t)offset < XBOX_CONTIG_SIZE)
@@ -226,20 +220,23 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
 #define NV097_HLE_DRAW_IV_COUNT           0x1FF4u
 #define NV097_HLE_DRAW_IV_PTR             0x1FF8u
 
-/* 4 MB lock-free SPSC index snapshot ring for D3D8-HLE DrawIndexedVertices:
+/* 512 KB lock-free SPSC index snapshot ring (fits 4x inside Jaguar's 2 MB L2):
  * guest-main (core 0) copies dynamic/static uint16_t indices at emit time so
  * nv2a-ack (core 1) never races subsequent guest writes. */
-#define HLE_IDX_RING_CAP                  (2u * 1024u * 1024u) /* 2M uint16 = 4 MB */
+#define HLE_IDX_RING_CAP                  (256u * 1024u) /* 256K uint16 = 512 KB */
 static uint16_t s_hle_idx_ring[HLE_IDX_RING_CAP];
 static uint32_t s_hle_idx_ring_pos;
+static const uint16_t *s_hle_idx_override;
 
 uint32_t nv2a_hle_snap_indices(uint32_t guest_va, uint32_t count)
 {
     uint32_t pos;
     const uint8_t *mem;
-    if (!guest_va || !count || count > 0xFFFFu || guest_va >= 0x04000000u)
+    uint32_t va_end = (guest_va >= 0x80000000u && guest_va < 0x84000000u) ? 0x84000000u : 0x04000000u;
+    if (!guest_va || !count || count > 0xFFFFu
+            || (guest_va >= 0x04000000u && !(guest_va >= 0x80000000u && guest_va < 0x84000000u)))
         return 0xFFFFFFFFu;
-    if ((uint64_t)guest_va + (uint64_t)count * 2u > 0x04000000u)
+    if ((uint64_t)guest_va + (uint64_t)count * 2u > va_end)
         return 0xFFFFFFFFu;
     pos = s_hle_idx_ring_pos;
     if (pos + count > HLE_IDX_RING_CAP)
@@ -255,6 +252,11 @@ const uint16_t *nv2a_hle_idx_ring_ptr(uint32_t off, uint32_t count)
     if (!count || off > HLE_IDX_RING_CAP || count > HLE_IDX_RING_CAP - off)
         return NULL;
     return &s_hle_idx_ring[off];
+}
+
+int nv2a_hle_idx_in_ring(const uint16_t *p)
+{
+    return p >= s_hle_idx_ring && p < s_hle_idx_ring + HLE_IDX_RING_CAP;
 }
 
 /* 8 MB lock-free SPSC vertex snapshot ring for D3D8-HLE DrawVerticesUP:
@@ -2287,7 +2289,7 @@ static int vsh_method(uint32_t method, uint32_t param)
         s_vsh.vp_dwords++;
         return 1;
     }
-    {
+    if (method >= 0x0440u && method < 0x0A60u) {
         /* method base, bytes, first context row, rows per 16-dword block */
         static const struct { uint32_t base, bytes, row, stride; } xf[] = {
             { 0x0680, 0x040, 0x00, 0 },   /* COMPOSITE_MATRIX         CMAT0 */
@@ -2791,7 +2793,12 @@ static struct {
 } s_perf;
 
 uint64_t nv2a_pb_now_ns(void) { return rt_now(); }
-void nv2a_pb_perf_scan_begin(void) { s_perf.scan_t0 = rt_now(); }
+void nv2a_pb_perf_scan_begin(void)
+{
+    extern uint32_t xbox_ContiguousAllocatedBytes(void);
+    s_contig_end_cached = xbox_ContiguousAllocatedBytes();
+    s_perf.scan_t0 = rt_now();
+}
 void nv2a_pb_perf_scan_end(void)
 {
     uint64_t now = rt_now();
@@ -5714,7 +5721,7 @@ static void draw_primitive(void)
         struct nv2a_pb_draw d;
         d.prim         = s_gpu.prim;
         d.attr         = s_gpu.attr;
-        d.idx          = s_gpu.idx;
+        d.idx          = s_hle_idx_override ? s_hle_idx_override : s_gpu.idx;
         d.idx_count    = s_gpu.idx_count;
         d.inline_data  = s_gpu.inline_active;
         d.inline_buf   = s_gpu.inline_buf;
@@ -6672,7 +6679,11 @@ static int flip_present_early(void)
  * pushbuffer (decode, draws, present), or idle waiting for the title to
  * submit. A frame is guest-bound when idle is large, executor-bound when
  * busy is near the interval. */
+#if defined(__ORBIS__) || defined(PS4)
+#define PACE_WINDOW 120
+#else
 #define PACE_WINDOW 600
+#endif
 static void pace_report(uint32_t flips)
 {
     static int on = -1;
@@ -6682,8 +6693,12 @@ static void pace_report(uint32_t flips)
     const char *e;
 
     if (on < 0) {
+#if defined(__ORBIS__) || defined(PS4)
+        on = 1;
+#else
         e = recomp_env(RENV_PACING_TRACE);
         on = e && *e && *e != '0';
+#endif
     }
     if (!on)
         return;
@@ -6705,6 +6720,28 @@ static void pace_report(uint32_t flips)
     pres = s_perf.flip_all - flip0;
     wall = now - w0;
     stall = s_pace.stall_ns;
+#if defined(__ORBIS__) || defined(PS4)
+    {
+        extern void ps4_log(const char *fmt, ...);
+        extern volatile uint32_t g_ps4_put_scans;
+        extern volatile uint32_t g_ps4_kick_clears;
+        extern volatile int32_t  g_ps4_pb_qdepth;
+        extern volatile int32_t  g_ps4_pb_qmax;
+        extern volatile uint32_t g_ps4_swap_count;
+        extern volatile uint32_t g_xbox_flip_count;
+        uint32_t puts = __atomic_exchange_n(&g_ps4_put_scans, 0, __ATOMIC_RELAXED);
+        uint32_t kicks = __atomic_exchange_n(&g_ps4_kick_clears, 0, __ATOMIC_RELAXED);
+        int32_t qmax = __atomic_exchange_n(&g_ps4_pb_qmax, 0, __ATOMIC_RELAXED);
+        int32_t ahead = (int32_t)(g_ps4_swap_count - g_xbox_flip_count);
+        ps4_log("[PS4-PACE] wall=%.2fms = vblank=%.2f + busy=%.2f (draw=%.2f pres=%.2f decode=%.2f) + idle=%.2f puts=%.1f kicks=%.1f q=%d(max=%d) ahead=%d (flip=%u)\n",
+                wall / 1e6 / n, stall / 1e6 / n, (double)(scan - stall) / 1e6 / n,
+                draw / 1e6 / n, pres / 1e6 / n,
+                (double)(int64_t)(scan - stall - draw - pres) / 1e6 / n,
+                (double)(int64_t)(wall - scan) / 1e6 / n,
+                (double)puts / n, (double)kicks / n,
+                (int)g_ps4_pb_qdepth, (int)qmax, ahead, flips);
+    }
+#else
     fprintf(stderr, "[PACING] swaps %u: interval 0:%u 1:%u 2:%u 3:%u 4+:%u"
             " immediate-flag %u late %u (flip %u)\n", s_pace.swaps,
             s_pace.iv[0], s_pace.iv[1], s_pace.iv[2], s_pace.iv[3],
@@ -6716,6 +6753,7 @@ static void pace_report(uint32_t flips)
             draw / 1e6 / n, pres / 1e6 / n,
             (double)(int64_t)(scan - stall - draw - pres) / 1e6 / n,
             (double)(int64_t)(wall - scan) / 1e6 / n);
+#endif
     n = 0;
     w0 = now;
     scan0 = s_perf.scan_all + (rt_now() - s_perf.scan_t0);
@@ -6922,6 +6960,177 @@ uint32_t nv2a_pb_exec_imm(uint32_t method, const uint32_t *w, uint32_t n)
     return m;
 }
 
+/* Batch fastpath for hot multi-word subchannel-0 runs (transform constants,
+ * transform programs, vertex array offsets/formats, combiner blocks, stage 1..3
+ * texture registers). Bit-identical to per-word nv2a_pb_exec_method(). */
+uint32_t nv2a_pb_exec_batch(uint32_t method, int noninc, const uint32_t *w, uint32_t n)
+{
+    static int s_batch_on = -1;
+    uint32_t i, m;
+
+    if (!s_exec_inited || !n)
+        return 0;
+    if (s_batch_on < 0) {
+        const char *e = getenv("RECOMP_PS4_PB_BATCH");
+        s_batch_on = !(e && e[0] == '0');
+    }
+    if (!s_batch_on)
+        return 0;
+
+    /* 1. Transform constants: 0x0B80..0x0BFC (biggest multi-word state block) */
+    if (method >= NV097_SET_TRANSFORM_CONSTANT_M
+            && method < NV097_SET_TRANSFORM_CONSTANT_M + 0x80u) {
+        uint32_t max_m = noninc ? n : ((NV097_SET_TRANSFORM_CONSTANT_M + 0x80u - method) >> 2);
+        m = n < max_m ? n : max_m;
+        if (!noninc && (((method - NV097_SET_TRANSFORM_CONSTANT_M) >> 2) & 3u) == 0u
+                && (m & 3u) == 0u && s_vsh.cload + (m >> 2) <= NV2A_VSH_CONSTANTS) {
+            uint32_t *dst = (uint32_t *)&s_vsh.c[s_vsh.cload][0];
+            if (memcmp(dst, w, (size_t)m * 4u) != 0) {
+                memcpy(dst, w, (size_t)m * 4u);
+                g_nv2a_vsh_c_gen++;
+            }
+            s_vsh.cload += (m >> 2);
+        } else {
+            uint32_t cur = method;
+            int changed = 0;
+            for (i = 0; i < m; i++) {
+                uint32_t comp = ((cur - NV097_SET_TRANSFORM_CONSTANT_M) >> 2) & 3u;
+                if (s_vsh.cload < NV2A_VSH_CONSTANTS) {
+                    uint32_t *cp = (uint32_t *)&s_vsh.c[s_vsh.cload][comp];
+                    if (*cp != w[i]) {
+                        *cp = w[i];
+                        changed = 1;
+                    }
+                }
+                if (comp == 3u)
+                    s_vsh.cload++;
+                if (!noninc)
+                    cur += 4u;
+            }
+            if (changed)
+                g_nv2a_vsh_c_gen++;
+        }
+        s_vsh.const_dwords += m;
+        s_perf.methods += m;
+        return m;
+    }
+
+    /* 2. Transform program upload: 0x0B00..0x0B7C */
+    if (method >= NV097_SET_TRANSFORM_PROGRAM_M
+            && method < NV097_SET_TRANSFORM_PROGRAM_M + 0x80u) {
+        uint32_t max_m = noninc ? n : ((NV097_SET_TRANSFORM_PROGRAM_M + 0x80u - method) >> 2);
+        m = n < max_m ? n : max_m;
+        if (!noninc && (((method - NV097_SET_TRANSFORM_PROGRAM_M) >> 2) & 3u) == 0u
+                && (m & 3u) == 0u && s_vsh.load + (m >> 2) <= NV2A_VSH_SLOTS) {
+            memcpy(&s_vsh.prog[s_vsh.load][0], w, (size_t)m * 4u);
+            s_vsh.load += (m >> 2);
+        } else {
+            uint32_t cur = method;
+            for (i = 0; i < m; i++) {
+                uint32_t comp = ((cur - NV097_SET_TRANSFORM_PROGRAM_M) >> 2) & 3u;
+                if (s_vsh.load < NV2A_VSH_SLOTS)
+                    s_vsh.prog[s_vsh.load][comp] = w[i];
+                if (comp == 3u)
+                    s_vsh.load++;
+                if (!noninc)
+                    cur += 4u;
+            }
+        }
+        s_vsh.prog_dwords += m;
+        s_perf.methods += m;
+        return m;
+    }
+
+    if (noninc)
+        return 0;
+
+    /* 3. Vertex array offsets: 0x1720..0x175C */
+    if (method >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET
+            && method < NV097_SET_VERTEX_DATA_ARRAY_OFFSET + NV_VERTEX_ATTRS * 4u) {
+        uint32_t idx0 = (method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
+        uint32_t max_m = NV_VERTEX_ATTRS - idx0;
+        m = n < max_m ? n : max_m;
+        for (i = 0; i < m; i++)
+            s_gpu.attr[idx0 + i].offset = dma_resolve(w[i]);
+        s_perf.methods += m;
+        return m;
+    }
+
+    /* 4. Vertex array formats: 0x1760..0x179C */
+    if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
+            && method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4u) {
+        uint32_t idx0 = (method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
+        uint32_t max_m = NV_VERTEX_ATTRS - idx0;
+        m = n < max_m ? n : max_m;
+        for (i = 0; i < m; i++) {
+            uint32_t p = w[i];
+            VertexAttr *a = &s_gpu.attr[idx0 + i];
+            a->type   =  p        & 0x0Fu;
+            a->size   = (p >> 4)  & 0x0Fu;
+            a->stride = (p >> 8)  & 0xFFu;
+        }
+        s_perf.methods += m;
+        return m;
+    }
+
+    /* 5. Stage 1..3 texture registers (0x1B40..NV_TEX_LAST): pure array store */
+    if (method >= (NV_TEX_FIRST + 0x40u) && method <= NV_TEX_LAST) {
+        uint32_t idx0 = (method - NV_TEX_FIRST) >> 2;
+        uint32_t max_m = ((NV_TEX_LAST - method) >> 2) + 1u;
+        m = n < max_m ? n : max_m;
+        memcpy(&s_tex_reg[idx0], w, (size_t)m * 4u);
+        memset(&s_tex_set[idx0], 1, m);
+        s_perf.methods += m;
+        return m;
+    }
+
+    /* 6. Combiner 8-stage blocks */
+    if (method >= NV097_SET_COMBINER_ALPHA_ICW_M && method < NV097_SET_COMBINER_ALPHA_ICW_M + 32u) {
+        uint32_t idx0 = (method - NV097_SET_COMBINER_ALPHA_ICW_M) >> 2;
+        m = n < (8u - idx0) ? n : (8u - idx0);
+        memcpy(&s_vsh.rc_aicw[idx0], w, (size_t)m * 4u);
+        s_perf.methods += m;
+        return m;
+    }
+    if (method >= NV097_SET_COMBINER_FACTOR0_M && method < NV097_SET_COMBINER_FACTOR0_M + 32u) {
+        uint32_t idx0 = (method - NV097_SET_COMBINER_FACTOR0_M) >> 2;
+        m = n < (8u - idx0) ? n : (8u - idx0);
+        memcpy(&s_vsh.rc_f0[idx0], w, (size_t)m * 4u);
+        s_perf.methods += m;
+        return m;
+    }
+    if (method >= NV097_SET_COMBINER_FACTOR1_M && method < NV097_SET_COMBINER_FACTOR1_M + 32u) {
+        uint32_t idx0 = (method - NV097_SET_COMBINER_FACTOR1_M) >> 2;
+        m = n < (8u - idx0) ? n : (8u - idx0);
+        memcpy(&s_vsh.rc_f1[idx0], w, (size_t)m * 4u);
+        s_perf.methods += m;
+        return m;
+    }
+    if (method >= NV097_SET_COMBINER_ALPHA_OCW_M && method < NV097_SET_COMBINER_ALPHA_OCW_M + 32u) {
+        uint32_t idx0 = (method - NV097_SET_COMBINER_ALPHA_OCW_M) >> 2;
+        m = n < (8u - idx0) ? n : (8u - idx0);
+        memcpy(&s_vsh.rc_aocw[idx0], w, (size_t)m * 4u);
+        s_perf.methods += m;
+        return m;
+    }
+    if (method >= NV097_SET_COMBINER_COLOR_ICW_M && method < NV097_SET_COMBINER_COLOR_ICW_M + 32u) {
+        uint32_t idx0 = (method - NV097_SET_COMBINER_COLOR_ICW_M) >> 2;
+        m = n < (8u - idx0) ? n : (8u - idx0);
+        memcpy(&s_vsh.rc_cicw[idx0], w, (size_t)m * 4u);
+        s_perf.methods += m;
+        return m;
+    }
+    if (method >= NV097_SET_COMBINER_COLOR_OCW_M && method < NV097_SET_COMBINER_COLOR_OCW_M + 32u) {
+        uint32_t idx0 = (method - NV097_SET_COMBINER_COLOR_OCW_M) >> 2;
+        m = n < (8u - idx0) ? n : (8u - idx0);
+        memcpy(&s_vsh.rc_cocw[idx0], w, (size_t)m * 4u);
+        s_perf.methods += m;
+        return m;
+    }
+
+    return 0;
+}
+
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
@@ -7013,6 +7222,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             return;
         }
     }
+#if !defined(__ORBIS__) && !defined(PS4)
     /* Bring-up: the first parameters each surface method carries. A wrong
      * pitch or clip is indistinguishable from a method never arriving unless
      * the values are visible. Read once: this runs for every method. */
@@ -7058,6 +7268,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                     s_gpu.flips, method, param);
         }
     }
+#endif
     if (subch != 0) {                      /* 3D class lives on subchannel 0 */
         note_unhandled(method, param);
         return;
@@ -7269,9 +7480,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 extern const uint16_t *nv2a_hle_idx_ring_ptr(uint32_t off, uint32_t cnt);
                 const uint16_t *src = nv2a_hle_idx_ring_ptr(param & 0x7FFFFFFFu, count);
                 if (src) {
-                    memcpy(s_gpu.idx, src, (size_t)count * 2u);
+                    s_hle_idx_override = src;
                     s_gpu.idx_count = count;
                     draw_primitive();
+                    s_hle_idx_override = NULL;
                 }
             } else {
                 const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
