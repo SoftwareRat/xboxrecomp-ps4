@@ -830,9 +830,6 @@ static void ps4_vk_present_slot(int slot_idx, uint32_t sw, uint32_t sh)
         nvk_image_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
-    if (g_ps4_dbg_open) {
-        ps4_dbg_draw_overlay(cb, dst);
-    }
     vkEndCommandBuffer(cb);
 
     VkSubmitInfo si;

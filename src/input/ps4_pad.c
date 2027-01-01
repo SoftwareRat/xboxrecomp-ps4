@@ -117,39 +117,6 @@ static DWORD ps4_pad_get_state(DWORD port, XBOX_INPUT_STATE *out)
     out->dwPacketNumber = ++s_pkt_num[port];
 
     uint32_t b = data.buttons;
-    if (port == 0) {
-        static uint32_t s_prev_b;
-        uint32_t pressed = b & ~s_prev_b;
-        int combo = ((b & ORBIS_PAD_BUTTON_L3) && (b & ORBIS_PAD_BUTTON_R3) &&
-                     (pressed & (ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3)));
-        if (combo) {
-            g_ps4_dbg_open = !g_ps4_dbg_open;
-        } else if (g_ps4_dbg_open) {
-            if (pressed & (ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1)) {
-                g_ps4_dbg_page = g_ps4_dbg_page ? 0 : 1;
-            }
-            if (pressed & ORBIS_PAD_BUTTON_UP) {
-                int c = g_ps4_dbg_cursor - 1;
-                if (c < 0) c = PS4_DBG_ITEM_COUNT - 1;
-                g_ps4_dbg_cursor = c;
-            }
-            if (pressed & ORBIS_PAD_BUTTON_DOWN) {
-                int c = g_ps4_dbg_cursor + 1;
-                if (c >= PS4_DBG_ITEM_COUNT) c = 0;
-                g_ps4_dbg_cursor = c;
-            }
-            if (pressed & (ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_CROSS)) {
-                ps4_dbg_menu_toggle(g_ps4_dbg_cursor);
-            }
-            if (pressed & ORBIS_PAD_BUTTON_CIRCLE) {
-                g_ps4_dbg_open = 0;
-            }
-            s_prev_b = b;
-            /* Absorb controller input while debug menu is open. */
-            return ERROR_SUCCESS;
-        }
-        s_prev_b = b;
-    }
 
     WORD w = 0;
     if (b & ORBIS_PAD_BUTTON_UP)        w |= XBOX_GAMEPAD_DPAD_UP;
